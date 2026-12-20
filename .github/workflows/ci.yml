@@ -1,0 +1,42 @@
+name: Kaze
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install .
+      - run: python -m unittest discover -s tests -v
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install .
+      - name: UDP and TLS loopback
+        shell: bash
+        run: bash scripts/netns_netem_bench.sh loopback | tee loopback.jsonl
+      - name: Real UDP and TLS through netem
+        shell: bash
+        run: |
+          sudo modprobe sch_netem || true
+          sudo env PYTHON="$(command -v python)" LOSS=2 DELAY_MS=30 DURATION=10 bash scripts/netns_netem_bench.sh netem | tee netem.jsonl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench
+          path: '*.jsonl'

@@ -1,0 +1,14 @@
+Kaze is based on the Python kaze_tunnel source supplied for this project.
+The MIT license in LICENSE covers this project's contributions.
+
+Design references supplied with the project:
+  filefox/kcp-over-tcp  https://github.com/filefox/kcp-over-tcp
+  AFK-in-RL/tsubasa     https://github.com/AFK-in-RL/tsubasa
+
+These repositories inspired design choices. No Go source or binaries from
+them were imported in this revision. Their licenses remain separate. Review
+the relevant upstream terms before incorporating code from either project.
+
+The Python cryptography dependency is installed separately and retains its
+own license and third-party notices. External FakeTCP backends are separate
+components and are not distributed by this repository.

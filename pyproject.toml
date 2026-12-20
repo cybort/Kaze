@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kaze-tunnel"
+version = "0.2.0"
+requires-python = ">=3.11"
+dependencies = ["cryptography>=43"]
+readme = "README.md"
+license = {file = "LICENSE"}
+
+[project.scripts]
+kaze = "kaze.runtime:main"
+
+[tool.setuptools]
+packages = ["kaze"]
