@@ -33,7 +33,7 @@ python -m kaze client 127.0.0.1:4400 --listen 127.0.0.1:8080 --paths 2 --metrics
 - 默认 --transport udp。--transport tls 只用 TLS。--transport auto 同时建立 UDP 和 TLS，服务端追加 --cert server.pem --key server.key，客户端追加 --ca ca.pem --server-name 证书中的DNS名称。TLS 1.3 校验服务端证书，仍需 KAZE_PSK。当前 auto 需要备用 TLS 在启动时可连接。
 - 两端都指定 --faketcp-backend kaze.sidecar 即可把外部 FakeTCP 程序接入切换链。配置 KAZE_LOCAL_PORT 为本机 Kaze 的回环 UDP 端口，KAZE_BACKEND_PORT 为本机后端的回环 UDP 端口。后端从固定端口双向收发，一包对应一个完整 Kaze 帧，并自行管理远端地址、原生权限和外层 MTU。两端后端须预先建立通道。也可传入可信 Python 模块名，提供 open_backend(client, host, port)，返回具有同步 send(packet, now)、异步 receive() 和同步 close() 的对象。
 - 仅注册 UDP 和 FakeTCP 时支持双向切换。三者齐备时按 UDP → FakeTCP → TLS → UDP 轮转。未安装后端时跳过 FakeTCP。仓库未内置 raw socket、WinDivert 或 Npcap 实现。测试直接连接两个本地适配端口，未验证外部后端的公网表现。
-- 客户端发起迁移，在备选路径交换独立 X25519 公钥和随机数。新密钥绑定旧会话 HMAC 证明、会话号、载体和 epoch。新密钥加密的 BIND 提交绑定，旧密钥只在排空期接受有限数据帧。TLS 路径停用常规内层 ARQ 和数据报 FEC。迁移握手超过重试期或备用链路断开时，可能需要重启两端。
+- 客户端发起迁移，在备选路径交换独立 X25519 公钥和随机数。新密钥绑定旧会话 HMAC 证明、会话号、载体和 epoch。新密钥加密的 BIND 提交绑定，旧密钥只在排空期接受有限数据帧。TLS 路径停用常规内层 ARQ 和数据报 FEC。备用 TLS 断开时移除该候选路径。迁移握手超过重试期或活动 TLS 断开时，可能需要重启两端。
 - 初始握手由 PSK 认证 INIT，RESP 绑定握手记录，FINISH 与 READY 做密钥确认。数据使用 ChaCha20-Poly1305，按 epoch 维护 1024 包滑动重放窗口。仅接受主版本 2，未知能力位忽略。协议未经独立安全审计。
 
 ## 调参及诊断
@@ -75,3 +75,16 @@ sudo env PYTHON="$(command -v python)" DELAY_MS=30 LOSS=2 RATE=20 DURATION=10 MB
 当前运行层为 IPv4、单对端、每会话最多 1024 个流 ID。固定目标转发不解析 SOCKS5，也未提供 TUN、路由接管、NAT 端口重绑定或多租户服务。运行时网络指纹只包含路由选出的本地 IP。Python RS 编解码和事件循环调度可能限制高包速。请先在受控网络验证。
 
 设计参考 [kcp-over-tcp](https://github.com/filefox/kcp-over-tcp) 和 [tsubasa](https://github.com/AFK-in-RL/tsubasa)。授权及第三方说明见 [MIT](LICENSE) 和 [NOTICE](NOTICE)。
+
+## 已测基线
+
+[GitHub Actions 运行 50612742225](https://github.com/cybort/Kaze/actions/runs/50612742225) 对应提交 054f79f。Ubuntu，1000 B 数据报，目标 12 Mbps，UDP 使用两个源端口。回环发送 5 秒，netem 发送 10 秒，单向 30 ms、2% 随机丢包、20 Mbps，两端均施加。停止发包后再等 2 秒。
+
+| 环境 | 载体 | 发出 / 回显 | 有效 Mbps | 回显率 | Kaze 字节放大 | P99 RTT |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 回环 | UDP | 7499 / 7499 | 12.00 | 100% | 1.073× | 3.05 ms |
+| 回环 | TLS | 7500 / 7500 | 12.00 | 100% | 1.071× | 3.09 ms |
+| netem | UDP | 14998 / 14713 | 11.77 | 98.10% | 1.223× | 106.09 ms |
+| netem | TLS | 2683 / 2433 | 1.95 | 90.68% | 1.072× | 3659.42 ms |
+
+这是一次随机丢包实测。TLS 写入受背压约束，发出数较低。统计截止时仍在队列或链路上的包也算未回显，不能把差额直接解读成 TCP 永久丢包。完整 JSONL 可在该次运行的 bench 产物中查看。

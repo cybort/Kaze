@@ -252,3 +252,14 @@ class Edges(unittest.TestCase):
         b.tick_ms(1.11)
         _pump(a, b, c, d, 1.2)
         self.assertFalse(a.streams[1].in_flight)
+
+    def test_standby_close(self):
+        a, b, c, d = pair()
+        a.attach_carrier(EmulatedWeakNetCarrier("tls", "tcp_tls", LinkImpairment()))
+        a.initiate_migration("tls", 1)
+        a.detach_standby("tls")
+        self.assertIsNone(a.pending)
+        a.tick_ms(2)
+        self.assertTrue(a.send_stream(1, b"still online", 2))
+        _pump(a, b, c, d, 2.1)
+        self.assertEqual(b.delivered_stream_data[1], b"still online")

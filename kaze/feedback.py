@@ -140,7 +140,12 @@ class Feedback:
 
     def feedback_tick(self, now):
         for pid, o in self.obs.items():
-            if o.dirty and now - o.last >= 0.1 and self.path_mgr.paths[pid].active:
+            if (
+                o.dirty
+                and now - o.last >= 0.1
+                and pid in self.path_mgr.paths
+                and self.path_mgr.paths[pid].active
+            ):
                 self.report(pid, o, now)
         if not self.negotiated_caps & C.SIZE_PROBE or now < self.next_probe:
             return

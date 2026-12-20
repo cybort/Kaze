@@ -183,6 +183,18 @@ class KazeSession(Exchange, Feedback):
         ):
             self.carrier_mgr.available_carriers.insert(1, "faketcp")
 
+    def detach_standby(self, pid):
+        """An optional reader ending must not terminate the working path."""
+        require(not self.path_mgr.paths[pid].active)
+        if self.pending and self.pending[0] == pid:
+            self.pending = None
+        if self.candidate and self.candidate[0] == pid:
+            self.candidate = None
+        self.carriers.pop(pid).close()
+        del self.path_mgr.paths[pid]
+        self.metrics.paths.pop(pid, None)
+        self.metrics.record_loop_trigger("carrier", "standby_closed")
+
     def activate(self, pid):
         kind = self.carriers[pid].carrier_type
         self.carrier_mgr.confirm_switch(kind)
@@ -742,7 +754,7 @@ class KazeSession(Exchange, Feedback):
             return
         self.rotation_tick(now)
         for sid, (body, pid) in list(self.pending_acks.items()):
-            if not self.path_mgr.paths[pid].active:
+            if pid not in self.path_mgr.paths or not self.path_mgr.paths[pid].active:
                 pid = self.path_mgr.best_path().path_id
             if self._send_encrypted(M.STREAM_ACK, body, pid, now):
                 del self.pending_acks[sid]

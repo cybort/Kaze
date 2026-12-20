@@ -120,6 +120,7 @@ async def run(args):
     servers = []
     tasks = set()
     errors = []
+    disconnected = asyncio.Event()
 
     def launch(coro):
         task = asyncio.create_task(coro)
@@ -150,7 +151,21 @@ async def run(args):
         while True:
             while args.bench and not client and len(s.delivered_datagrams) > 1024:
                 await asyncio.sleep(0.002)
-            raw = await c.receive()
+            try:
+                raw = await c.receive()
+            except (asyncio.IncompleteReadError, ConnectionError) as exc:
+                path = s.path_mgr.paths[c.path_id]
+                if path.active:
+                    if (
+                        isinstance(exc, asyncio.IncompleteReadError)
+                        and not exc.partial
+                        and c.carrier_type == "tcp_tls"
+                    ):
+                        disconnected.set()
+                        return
+                    raise
+                s.detach_standby(c.path_id)
+                return
             s.on_packet(raw, c.path_id, clock())
 
     if args.transport != "tls":
@@ -216,6 +231,8 @@ async def run(args):
     start = clock()
     retry = 0
     while not s.handshake_complete:
+        if disconnected.is_set():
+            raise ConnectionError("connection closed during handshake")
         if errors:
             raise errors.pop()
         now = clock()
@@ -266,6 +283,10 @@ async def run(args):
     fast = slow = score = clock()
     try:
         while True:
+            if disconnected.is_set():
+                if benchmark:
+                    raise ConnectionError("peer closed before benchmark completed")
+                return
             if errors:
                 raise errors.pop()
             if benchmark and benchmark.done():
