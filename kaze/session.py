@@ -75,6 +75,7 @@ class KazeSession(Exchange, Feedback):
         )
         self.window = Window()
         self.binding = None
+        self.pending_acks = {}
         self.last_rx = self.last_ping = self.last_round = 0
         self.timed_out = False
         self._last_fec = 0
@@ -268,7 +269,10 @@ class KazeSession(Exchange, Feedback):
         prepaid=False,
     ) -> int | None:
         assert self.cipher is not None, "Handshake not completed"
-        if not prepaid and not self.reserve(len(plaintext) + 40, now):
+        if not prepaid and (
+            not self.carriers[path_id].writable()
+            or not self.reserve(len(plaintext) + 40, now)
+        ):
             return None
         epoch = self.epoch
         pkt_num = self._next_pkt_num()
@@ -331,12 +335,14 @@ class KazeSession(Exchange, Feedback):
         )
 
         use_fec = use_fec and self.carriers[pid].carrier_type != "tcp_tls"
-        if len(chunks) > 255 or not self.reserve(
-            len(payload) + len(chunks) * (70 + pad_len), now
+        if (
+            not self.carriers[pid].writable()
+            or len(chunks) > 255
+            or not self.reserve(len(payload) + len(chunks) * (70 + pad_len), now)
         ):
             return False
-        if self._tx_fec_pending and self._fec_pid != pid:
-            self.flush_pending_fec(now)
+        # Groups are session-wide. Alternating ports must not turn every
+        # symbol into a shortened group. Rotation flushes before key change.
         seq = self.datagram_bearer.next_seq()
         self.metrics.payload_bytes_sent += len(payload)
         for idx, chunk in enumerate(chunks):
@@ -436,6 +442,7 @@ class KazeSession(Exchange, Feedback):
         count = max(1, (len(data) + size - 1) // size)
         if (
             st.failed
+            or not self.carriers[pid].writable()
             or st._next_tx_seq + count > st.send_base + st.window
             or not self.reserve(len(data) + 52 * count, now)
         ):
@@ -700,9 +707,11 @@ class KazeSession(Exchange, Feedback):
         ack_body = struct.pack("!IIB", bh.channel_id, cum_ack, len(sacks)) + b"".join(
             struct.pack("!I", s) for s in sacks
         )
-        self._send_encrypted(
-            MsgType.STREAM_ACK, ack_body, rx_path_id, now, category="keepalive"
-        )
+        if self._send_encrypted(M.STREAM_ACK, ack_body, rx_path_id, now):
+            self.pending_acks.pop(bh.channel_id, None)
+        else:
+            # A lost final ACK would otherwise stall a reliable outer stream.
+            self.pending_acks[bh.channel_id] = (ack_body, rx_path_id)
 
     def _handle_stream_ack(self, pt: bytes, now: float) -> None:
         stream_id, cum_ack, n_sacks = struct.unpack("!IIB", pt[:9])
@@ -732,6 +741,11 @@ class KazeSession(Exchange, Feedback):
             self.metrics.record_loop_trigger("session", "timeout")
             return
         self.rotation_tick(now)
+        for sid, (body, pid) in list(self.pending_acks.items()):
+            if not self.path_mgr.paths[pid].active:
+                pid = self.path_mgr.best_path().path_id
+            if self._send_encrypted(M.STREAM_ACK, body, pid, now):
+                del self.pending_acks[sid]
         self.feedback_tick(now)
         if now - self.last_ping >= self.cfg.keepalive_s:
             for path in self.path_mgr.paths.values():

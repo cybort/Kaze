@@ -34,6 +34,7 @@ class PathDiagnostic:
 class DiagnosticsRegistry:
     # Effective vs wire accounting
     peer_delivered: int = 0
+    datagram_efficiency: float = 0
     payload_bytes_sent: int = 0
     payload_bytes_delivered: int = 0
     wire_bytes_sent: int = 0
@@ -86,6 +87,7 @@ class DiagnosticsRegistry:
 
     def snapshot(self) -> dict:
         return {
+            "datagram_efficiency": self.datagram_efficiency,
             "payload_bytes_sent": self.payload_bytes_sent,
             "payload_bytes_delivered": self.payload_bytes_delivered,
             "wire_bytes_sent": self.wire_bytes_sent,

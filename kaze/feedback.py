@@ -127,8 +127,8 @@ class Feedback:
             ):
                 self.baseline[pid] = (a, w, d)
             # Normalize by offered traffic. A demand drop alone is not congestion.
-            efficiency = max(0, d - z) / (w - y)
-            delivery = efficiency * (w - y) / (a - x)
+            self.metrics.datagram_efficiency = max(0, d - z) / (w - y)
+            delivery = max(0, d - z) / (a - x)
             (k, m), rollback = self.fec_ctrl.evaluate(
                 now, best.loss_rate, best.avg_burst_len, delivery
             )

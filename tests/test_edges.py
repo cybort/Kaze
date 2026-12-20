@@ -216,3 +216,39 @@ class Edges(unittest.TestCase):
         self.assertFalse(b._rx_fec_groups)
         self.assertEqual(len(b.delivered_datagrams), 4096)
         self.assertLessEqual(b._seen.bits.bit_length(), 4096)
+
+    def test_real_policer_and_cap(self):
+        a, b, c, d = pair()
+        c.impairment.policer_bps = 1400000
+        for i in range(15000):
+            t = 1 + i * 0.001
+            a.send_datagram(bytes(200), t)
+            _pump(a, b, c, d, t)
+            a.tick_ms(t)
+            b.tick_ms(t)
+            if i % 1000 == 999:
+                a.tick_sec(t)
+                cap = a.resume_ctrl.rate_cap_bps
+                if cap:
+                    self.assertLessEqual(a.wire_budget.rate_bps, cap)
+        self.assertGreater(c.dropped_policer, 0)
+        self.assertEqual(a.metrics.loop_triggers["rate:policer_backoff"], 1)
+
+    def test_alternating_ports(self):
+        a, b, c, d = pair(tier=1)
+        x = EmulatedWeakNetCarrier("second", "udp", LinkImpairment())
+        a.attach_carrier(x)
+        for i in range(10):
+            self.assertTrue(a.send_datagram(bytes(100), 1, ["udp0", "second"][i % 2]))
+        self.assertEqual(c.sent_count + x.sent_count, 12)
+
+    def test_final_ack_backpressure(self):
+        a, b, c, d = pair()
+        a.send_stream(1, b"last", 1)
+        b.wire_budget._tokens_bytes = 0
+        b.wire_budget._last_refill_t = 1.1
+        _pump(a, b, c, d, 1.1)
+        self.assertIn(1, b.pending_acks)
+        b.tick_ms(1.11)
+        _pump(a, b, c, d, 1.2)
+        self.assertFalse(a.streams[1].in_flight)

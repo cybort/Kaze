@@ -148,6 +148,8 @@ async def run(args):
 
     async def receive(c):
         while True:
+            while args.bench and not client and len(s.delivered_datagrams) > 1024:
+                await asyncio.sleep(0.002)
             raw = await c.receive()
             s.on_packet(raw, c.path_id, clock())
 
@@ -220,7 +222,11 @@ async def run(args):
         if client and now - start > 15:
             raise TimeoutError("Kaze handshake")
         if client and now >= retry:
-            s.send_hello(s.path_mgr.best_path().path_id, now)
+            pid = s.path_mgr.best_path().path_id
+            if now - start >= 3 and not s.response:
+                paths = list(s.carriers)
+                pid = paths[int((now - start) // 3) % len(paths)]
+            s.send_hello(pid, now)
             retry = now + 0.4
         await asyncio.sleep(0.002)
     if client:

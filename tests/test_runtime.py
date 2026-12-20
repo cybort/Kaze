@@ -1,9 +1,14 @@
-import asyncio, unittest, os, socket, sys
+import asyncio
+import os
+import socket
+import sys
+import unittest
 from contextlib import ExitStack
-from kaze import KazeConfig, KazeSession
-from kaze.sidecar import LocalBackend
-from kaze.carriers import UdpCarrier, FakeTcpCarrier
 from unittest.mock import patch
+
+from kaze import KazeConfig, KazeSession
+from kaze.carriers import FakeTcpCarrier, UdpCarrier
+from kaze.sidecar import LocalBackend
 
 
 def ports(n):
@@ -106,7 +111,9 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
                 "--metrics",
                 str(metrics),
             )
-            await asyncio.wait_for(cli.stderr.readuntil(b"connected\n"), 10)
+            for expected in (b"connecting", b"connected"):
+                line = await asyncio.wait_for(cli.stderr.readline(), 15)
+                self.assertEqual(line.strip(), expected)
             await asyncio.sleep(0.15)
             for _ in range(2):
                 r, w = await asyncio.open_connection("127.0.0.1", listen)

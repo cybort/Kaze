@@ -110,7 +110,7 @@ class RateController:
             int(self.current_target_bps * self.cfg.policer_backoff_factor),
         )
         self.current_target_bps = new_rate
-        self.budget.set_rate_bps(new_rate)
+        self.budget.set_rate_bps(min(new_rate, self.budget.rate_bps))
         self.metrics.record_loop_trigger("rate", "policer_backoff")
 
     def evaluate(

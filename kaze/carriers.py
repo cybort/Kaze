@@ -35,6 +35,9 @@ class Carrier(ABC):
     carrier_type: str
     path_id: str
 
+    def writable(self):
+        return True
+
     @abstractmethod
     def send(self, packet: bytes, now: float) -> None: ...
 
@@ -107,9 +110,17 @@ class TcpTlsCarrier(Carrier):
         self.path_id = "tls"
         self.reader, self.writer = reader, writer
 
+        sock = writer.get_extra_info("socket")
+        if sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+
+    def writable(self):
+        return (
+            not self.writer.is_closing()
+            and self.writer.transport.get_write_buffer_size() < 65536
+        )
+
     def send(self, packet, now):
-        if self.writer.transport.get_write_buffer_size() > 4194304:
-            raise BufferError("TLS sender stalled")
         self.writer.write(struct.pack("!H", len(packet)) + packet)
 
     async def receive(self):
