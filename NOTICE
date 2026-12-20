@@ -12,3 +12,7 @@ the relevant upstream terms before incorporating code from either project.
 The Python cryptography dependency is installed separately and retains its
 own license and third-party notices. External FakeTCP backends are separate
 components and are not distributed by this repository.
+
+The Rust port is based on the supplied kaze-rs sources. Third-party Rust
+crates retain their own licenses. Binary distributions include the Cargo
+dependency list and available license texts under THIRD-PARTY.

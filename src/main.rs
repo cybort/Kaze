@@ -1,0 +1,1495 @@
+//! Kaze v2 Tunnel CLI & Async Runtime (TUN + SOCKS5 + TCP Forward + UDP/TLS1.3).
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use clap::{Parser, Subcommand};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{mpsc, Mutex};
+use tokio_rustls::rustls;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use kaze::config::{FecHarqConfig, KazeConfig};
+use kaze::control::PathMemoryStore;
+use kaze::session::KazeSession;
+use kaze::socks5;
+use kaze::tun::TunDevice;
+use kaze::wire::{cap, MsgType, SessionHeader};
+
+// ---------------------------------------------------------------------------
+// CLI Definition
+// ---------------------------------------------------------------------------
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "kaze",
+    version,
+    about = "Kaze v2 Weak-Network Tunnel — Rust Binary (TUN, SOCKS5, TCP Forward, UDP/TLS 1.3)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run Kaze tunnel server
+    Server {
+        /// UDP bind address (e.g. 0.0.0.0:9000)
+        #[arg(long, default_value = "0.0.0.0:9000")]
+        bind: String,
+        /// Optional TLS 1.3 bind address (e.g. 0.0.0.0:9443)
+        #[arg(long)]
+        tls_bind: Option<String>,
+        /// Transport mode: udp, tls, auto
+        #[arg(long, default_value = "udp",value_parser=["udp","tls","auto"])]
+        transport: String,
+        /// Pre-shared key (64-char hex = 32 bytes; defaults to KAZE_PSK env var)
+        #[arg(long)]
+        psk: Option<String>,
+        /// Fixed TCP forwarding target (host:port) for `OPEN` streams (Python interop)
+        #[arg(long)]
+        target: Option<String>,
+        /// Allow dynamic SOCKS5 `DIAL<host:port>` targets on server
+        #[arg(long, default_value_t = false)]
+        allow_dial: bool,
+        /// Linux TUN interface name (e.g. kaze0) for L3 datagram bridging
+        #[arg(long)]
+        tun: Option<String>,
+        /// TUN IPv4 CIDR (e.g. 10.77.0.1/24)
+        #[arg(long)]
+        tun_cidr: Option<String>,
+        /// TUN MTU (default 1280)
+        #[arg(long, default_value_t = 1280)]
+        tun_mtu: usize,
+        /// Initial FEC tier (0..4)
+        #[arg(long, default_value_t = 0)]
+        tier: usize,
+        /// TLS server certificate PEM
+        #[arg(long)]
+        cert: Option<PathBuf>,
+        /// TLS server private key PEM
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// Prometheus /metrics & /healthz HTTP bind (e.g. 127.0.0.1:9100)
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Periodic JSON diagnostics interval in seconds (0 = off)
+        #[arg(long, default_value_t = 0.0)]
+        score: f64,
+        /// Max wire bandwidth in Mbps
+        #[arg(long, default_value_t = 200.0)]
+        max_mbps: f64,
+    },
+    /// Run Kaze tunnel client
+    Client {
+        /// Server UDP address (host:port)
+        #[arg(long)]
+        server: String,
+        /// Optional server TLS 1.3 address (host:port); defaults to --server when --transport=tls
+        #[arg(long)]
+        tls_server: Option<String>,
+        /// Transport mode: udp, tls, auto
+        #[arg(long, default_value = "udp",value_parser=["udp","tls","auto"])]
+        transport: String,
+        /// Number of UDP source-port paths (1..16)
+        #[arg(long, default_value_t = 2)]
+        paths: usize,
+        /// Pre-shared key (64-char hex = 32 bytes; defaults to KAZE_PSK env var)
+        #[arg(long)]
+        psk: Option<String>,
+        /// Local TCP forward listen address (e.g. 127.0.0.1:8080) -> sends `OPEN`
+        #[arg(long)]
+        listen: Option<String>,
+        /// Local RFC 1928 SOCKS5 proxy listen address (e.g. 127.0.0.1:1080) -> sends `DIAL`
+        #[arg(long)]
+        socks5: Option<String>,
+        /// Linux TUN interface name (e.g. kaze0)
+        #[arg(long)]
+        tun: Option<String>,
+        /// TUN IPv4 CIDR (e.g. 10.77.0.2/24)
+        #[arg(long)]
+        tun_cidr: Option<String>,
+        /// TUN MTU (default 1280)
+        #[arg(long, default_value_t = 1280)]
+        tun_mtu: usize,
+        /// Initial FEC tier (0..4)
+        #[arg(long, default_value_t = 0)]
+        tier: usize,
+        /// TLS CA certificate PEM
+        #[arg(long)]
+        ca: Option<PathBuf>,
+        /// TLS SNI server name
+        #[arg(long, default_value = "localhost")]
+        server_name: String,
+        /// Careful Resume path memory JSON file
+        #[arg(long)]
+        memory: Option<PathBuf>,
+        /// Prometheus /metrics & /healthz HTTP bind (e.g. 127.0.0.1:9101)
+        #[arg(long)]
+        metrics: Option<String>,
+        /// Periodic JSON diagnostics interval in seconds (0 = off)
+        #[arg(long, default_value_t = 0.0)]
+        score: f64,
+        /// Max wire bandwidth in Mbps
+        #[arg(long, default_value_t = 200.0)]
+        max_mbps: f64,
+        /// Run datagram echo benchmark
+        #[arg(long, default_value_t = false)]
+        bench: bool,
+        /// Benchmark active duration in seconds
+        #[arg(long, default_value_t = 5.0)]
+        seconds: f64,
+        /// Benchmark tail settle time in seconds
+        #[arg(long, default_value_t = 1.0)]
+        settle: f64,
+        /// Benchmark datagram payload size in bytes
+        #[arg(long, default_value_t = 800)]
+        size: usize,
+        /// Benchmark target send rate in Mbps
+        #[arg(long, default_value_t = 20.0)]
+        mbps: f64,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: PSK, Time, Framing, TLS, Metrics HTTP Server
+// ---------------------------------------------------------------------------
+
+fn resolve_psk(arg: Option<String>) -> Result<Vec<u8>, String> {
+    let raw = arg
+        .or_else(|| std::env::var("KAZE_PSK").ok())
+        .ok_or_else(|| "PSK required via --psk <hex> or KAZE_PSK env var".to_string())?;
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 {
+        hex::decode(trimmed).map_err(|e| format!("invalid hex PSK: {e}"))
+    } else if trimmed.len() >= 32 {
+        Ok(trimmed.as_bytes().to_vec())
+    } else {
+        Err("PSK must be at least 32 bytes (or 64 hex chars)".into())
+    }
+}
+
+fn build_config(psk: Vec<u8>, tier: usize, max_mbps: f64) -> Result<KazeConfig, String> {
+    if !max_mbps.is_finite() || max_mbps < 1.0 || tier > 4 {
+        return Err("invalid --max-mbps or --tier".into());
+    }
+    let mut cfg = KazeConfig::new(psk)?;
+    cfg.fec = FecHarqConfig {
+        initial_tier: tier.min(4),
+        ..FecHarqConfig::default()
+    };
+    let max_bps = ((max_mbps * 1_000_000.0) as u64).max(1_000_000);
+    cfg.rate.max_wire_bw_bps = max_bps;
+    cfg.rate.target_bw_bps = (max_bps / 2).max(1_000_000);
+    Ok(cfg)
+}
+
+fn wall_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64()
+}
+
+fn authenticated_init(cfg: &KazeConfig, pkt: &[u8]) -> bool {
+    use kaze::crypto::{constant_time_eq, hmac_sha256};
+    pkt.len() == 108 && constant_time_eq(&hmac_sha256(&cfg.psk, &pkt[..76]), &pkt[76..])
+}
+
+fn mono_secs(origin: Instant) -> f64 {
+    origin.elapsed().as_secs_f64() + 100.0
+}
+
+fn encode_stream_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + payload.len());
+    out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Incremental decoder for `[u16_be len][payload]` stream frames.
+#[derive(Default)]
+struct StreamFrameDecoder {
+    buf: Vec<u8>,
+}
+
+impl StreamFrameDecoder {
+    fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    fn next_frame(&mut self) -> Option<Vec<u8>> {
+        if self.buf.len() < 2 {
+            return None;
+        }
+        let len = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+        if self.buf.len() < 2 + len {
+            return None;
+        }
+        let payload = self.buf[2..2 + len].to_vec();
+        self.buf.drain(..2 + len);
+        Some(payload)
+    }
+}
+
+#[allow(deprecated)]
+fn build_tls_acceptor(cert_path: &PathBuf, key_path: &PathBuf) -> Result<TlsAcceptor, String> {
+    let cert_file = std::fs::File::open(cert_path).map_err(|e| format!("open cert: {e}"))?;
+    let mut cert_reader = std::io::BufReader::new(cert_file);
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("parse cert: {e}"))?;
+
+    let key_file = std::fs::File::open(key_path).map_err(|e| format!("open key: {e}"))?;
+    let mut key_reader = std::io::BufReader::new(key_file);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| format!("parse key: {e}"))?
+        .ok_or_else(|| "no private key found in PEM".to_string())?;
+
+    let mut config =
+        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("tls server config: {e}"))?;
+    config.alpn_protocols = vec![b"kaze/2".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+#[allow(deprecated)]
+fn build_tls_connector(ca_path: Option<&PathBuf>) -> Result<TlsConnector, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(ca) = ca_path {
+        let f = std::fs::File::open(ca).map_err(|e| format!("open ca: {e}"))?;
+        let mut reader = std::io::BufReader::new(f);
+        for cert in rustls_pemfile::certs(&mut reader) {
+            let cert = cert.map_err(|e| format!("parse ca: {e}"))?;
+            roots.add(cert).map_err(|e| format!("add ca: {e}"))?;
+        }
+    }
+    let mut config =
+        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    config.alpn_protocols = vec![b"kaze/2".to_vec()];
+    Ok(TlsConnector::from(Arc::new(config)))
+}
+
+async fn spawn_metrics_server(bind: String, metrics_text: Arc<Mutex<String>>) {
+    let listener = match TcpListener::bind(&bind).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[kaze] metrics bind {bind} failed: {e}");
+            return;
+        }
+    };
+    eprintln!("[kaze] metrics HTTP listening on http://{bind}/metrics");
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let text = metrics_text.clone();
+            tokio::spawn(async move {
+                let mut req = [0u8; 1024];
+                let n = match stream.read(&mut req).await {
+                    Ok(n) if n > 0 => n,
+                    _ => return,
+                };
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                let first_line = req_str.lines().next().unwrap_or("");
+                let (status, content_type, body) = if first_line.contains(" /healthz") {
+                    ("200 OK", "text/plain; charset=utf-8", "ok\n".to_string())
+                } else if first_line.contains(" /metrics") {
+                    let body = text.lock().await.clone();
+                    ("200 OK", "text/plain; version=0.0.4; charset=utf-8", body)
+                } else {
+                    ("404 Not Found", "text/plain", "not found\n".to_string())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Stream Relay Helper
+// ---------------------------------------------------------------------------
+
+enum StreamEvent {
+    Data(u32, Vec<u8>),
+    Closed(u32),
+}
+
+// Preserve stream ordering across rate/window backpressure. Hold at most one
+// event outside the bounded channel, and retry after processing incoming ACKs.
+fn retry_event(session: &mut KazeSession, pending: &mut Option<StreamEvent>, now: f64) -> bool {
+    let Some(ev) = pending.as_ref() else {
+        return true;
+    };
+    let (sid, data) = match ev {
+        StreamEvent::Data(sid, data) => (*sid, data.as_slice()),
+        StreamEvent::Closed(sid) => (*sid, &[][..]),
+    };
+    if session.send_stream(sid, &encode_stream_frame(data), now)
+        || session.streams.get(&sid).is_none_or(|st| st.failed)
+    {
+        *pending = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn socks_reply(status: u8) -> Vec<u8> {
+    vec![5, status, 0, 1, 0, 0, 0, 0, 0, 0]
+}
+
+struct ActiveStream {
+    decoder: StreamFrameDecoder,
+    opened: bool,
+    tx_to_tcp: Option<mpsc::Sender<Vec<u8>>>,
+}
+
+fn spawn_tcp_bridge(
+    stream_id: u32,
+    tcp: TcpStream,
+    mut rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
+    tx_to_tunnel: mpsc::Sender<StreamEvent>,
+) {
+    let _ = tcp.set_nodelay(true);
+    let (mut rd, mut wr) = tcp.into_split();
+
+    tokio::spawn(async move {
+        while let Some(chunk) = rx_from_tunnel.recv().await {
+            if chunk.is_empty() {
+                let _ = wr.shutdown().await;
+                break;
+            }
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(15), wr.write_all(&chunk)).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let mut buf = vec![0u8; 8192];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    let _ = tx_to_tunnel.send(StreamEvent::Closed(stream_id)).await;
+                    break;
+                }
+                Ok(n) => {
+                    if tx_to_tunnel
+                        .send(StreamEvent::Data(stream_id, buf[..n].to_vec()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Server Mode
+// ---------------------------------------------------------------------------
+
+// Optional local datagram handoff to the same external backend as Python.
+async fn sidecar() -> Result<Option<Arc<UdpSocket>>, String> {
+    let port = |key| {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|p| *p != 0)
+    };
+    if std::env::var_os("KAZE_BACKEND_PORT").is_none() {
+        return Ok(None);
+    }
+    let local = port("KAZE_LOCAL_PORT").ok_or("invalid KAZE_LOCAL_PORT")?;
+    let peer = port("KAZE_BACKEND_PORT").ok_or("invalid KAZE_BACKEND_PORT")?;
+    if local == peer {
+        return Err("sidecar ports must differ".into());
+    }
+    let socket = UdpSocket::bind(("127.0.0.1", local))
+        .await
+        .map_err(|e| e.to_string())?;
+    socket
+        .connect(("127.0.0.1", peer))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(Some(Arc::new(socket)))
+}
+
+struct ServerSessionState {
+    backend: Option<Arc<UdpSocket>>,
+    pending: Option<StreamEvent>,
+    created: f64,
+    session: KazeSession,
+    path_addrs: HashMap<String, SocketAddr>,
+    addr_paths: HashMap<SocketAddr, String>,
+    tls_tx: Option<mpsc::Sender<Vec<u8>>>,
+    streams: HashMap<u32, ActiveStream>,
+    stream_ev_tx: mpsc::Sender<StreamEvent>,
+    stream_ev_rx: mpsc::Receiver<StreamEvent>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_server(
+    bind: String,
+    tls_bind: Option<String>,
+    transport: String,
+    psk: Vec<u8>,
+    target: Option<String>,
+    allow_dial: bool,
+    tun_name: Option<String>,
+    tun_cidr: Option<String>,
+    tun_mtu: usize,
+    tier: usize,
+    cert: Option<PathBuf>,
+    key: Option<PathBuf>,
+    metrics_bind: Option<String>,
+    score_interval: f64,
+    max_mbps: f64,
+) -> Result<(), String> {
+    let origin = Instant::now();
+    let mut cfg = build_config(psk, tier, max_mbps)?;
+    let backend = if transport == "tls" {
+        None
+    } else {
+        sidecar().await?
+    };
+    cfg.carrier.allow_faketcp = backend.is_some();
+
+    if transport != "udp" && (cert.is_none() || key.is_none()) {
+        return Err("TLS requires --cert and --key".into());
+    }
+    let udp = Arc::new(
+        UdpSocket::bind(if transport == "tls" {
+            "127.0.0.1:0"
+        } else {
+            bind.as_str()
+        })
+        .await
+        .map_err(|e| format!("UDP bind {bind} failed: {e}"))?,
+    );
+    if transport != "tls" {
+        eprintln!("[kaze] server UDP listening on {bind}");
+    }
+
+    let tun = if let Some(name) = tun_name {
+        let dev = TunDevice::open(&name, tun_cidr.as_deref(), tun_mtu)
+            .map_err(|e| format!("open TUN {name} failed: {e}"))?;
+        eprintln!("[kaze] server TUN {} ready (mtu={})", dev.name, tun_mtu);
+        Some(Arc::new(dev))
+    } else {
+        None
+    };
+
+    let metrics_text = Arc::new(Mutex::new(String::new()));
+    if let Some(mbind) = metrics_bind {
+        spawn_metrics_server(mbind, metrics_text.clone()).await;
+    }
+
+    let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<(u64, Vec<u8>, mpsc::Sender<Vec<u8>>)>(256);
+    if transport == "tls" || transport == "auto" || tls_bind.is_some() {
+        if let (Some(c), Some(k)) = (cert.as_ref(), key.as_ref()) {
+            let acceptor = build_tls_acceptor(c, k)?;
+            let tbind = tls_bind.unwrap_or_else(|| bind.clone());
+            let listener = TcpListener::bind(&tbind)
+                .await
+                .map_err(|e| format!("TLS bind {tbind} failed: {e}"))?;
+            eprintln!("[kaze] server TLS 1.3 listening on {tbind}");
+            tokio::spawn(async move {
+                while let Ok((tcp, peer)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    let tls_in_tx = tls_in_tx.clone();
+                    tokio::spawn(async move {
+                        let tls = match acceptor.accept(tcp).await {
+                            Ok(s) => s,
+                            Err(e) => {
+                                eprintln!("[kaze] TLS accept from {peer} failed: {e}");
+                                return;
+                            }
+                        };
+                        let (mut rd, mut wr) = tokio::io::split(tls);
+                        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+                        tokio::spawn(async move {
+                            while let Some(pkt) = out_rx.recv().await {
+                                let mut frame = Vec::with_capacity(2 + pkt.len());
+                                frame.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+                                frame.extend_from_slice(&pkt);
+                                if !matches!(
+                                    tokio::time::timeout(
+                                        Duration::from_secs(15),
+                                        wr.write_all(&frame)
+                                    )
+                                    .await,
+                                    Ok(Ok(()))
+                                ) {
+                                    break;
+                                }
+                            }
+                        });
+                        let mut len_buf = [0u8; 2];
+                        loop {
+                            if rd.read_exact(&mut len_buf).await.is_err() {
+                                break;
+                            }
+                            let len = u16::from_be_bytes(len_buf) as usize;
+                            let mut pkt = vec![0u8; len];
+                            if rd.read_exact(&mut pkt).await.is_err() {
+                                break;
+                            }
+                            if let Ok(hdr) = SessionHeader::unpack(&pkt) {
+                                if tls_in_tx
+                                    .send((hdr.session_id, pkt, out_tx.clone()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(256);
+    if let Some(dev) = tun.clone() {
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match dev.recv(&mut buf).await {
+                    Ok(n) if n > 0 => {
+                        if tun_tx.send(buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        eprintln!("[kaze] TUN read error: {e}");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    let mut sessions: HashMap<u64, ServerSessionState> = HashMap::new();
+    let mut udp_buf = vec![0u8; 4096];
+    let mut side_buf = [0u8; 4096];
+    let mut tick_ms_int = tokio::time::interval(Duration::from_millis(5));
+    let mut tick_sec_int = tokio::time::interval(Duration::from_secs(1));
+    let mut tick_10s_int = tokio::time::interval(Duration::from_secs(1));
+    let mut last_score = mono_secs(origin);
+
+    loop {
+        tokio::select! {
+            Ok(n) = async {backend.as_ref().expect("enabled").recv(&mut side_buf).await}, if backend.is_some()=>{
+                let pkt=&side_buf[..n];
+                let now=mono_secs(origin);
+                if let Ok(h)=SessionHeader::unpack(pkt){
+                    if let Some(st)=sessions.get_mut(&h.session_id){
+                        if !st.session.handshake_complete {continue;}
+                        if !st.session.carriers.contains_key("fake"){st.session.attach_carrier("fake".into(),"faketcp".into());}
+                        if st.session.on_packet(pkt,"fake",now){
+                            flush_server_session(st,&udp,tun.as_deref(),target.as_deref(),allow_dial,now).await;
+                        }
+                    }
+                }
+            }
+            res = udp.recv_from(&mut udp_buf), if transport!="tls" => {
+                if let Ok((n, peer)) = res {
+                    let pkt = &udp_buf[..n];
+                    let now = mono_secs(origin);
+                    if let Ok(hdr) = SessionHeader::unpack(pkt) {
+                        let sid = hdr.session_id;
+                        if !sessions.contains_key(&sid) && hdr.msg_type == MsgType::HandshakeInit {
+                            if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,&pkt){continue;}
+                            let (ev_tx, ev_rx) = mpsc::channel(256);
+                            let sess = KazeSession::new(
+                                false,
+                                cfg.clone(),
+                                Some(sid),
+                                cap::ALL_V1,
+                                false,
+                                None,
+                            );
+                            sessions.insert(sid, ServerSessionState {
+                                session: sess,backend:backend.clone(), pending:None,created:now,
+                                path_addrs: HashMap::new(),
+                                addr_paths: HashMap::new(),
+                                tls_tx: None,
+                                streams: HashMap::new(),
+                                stream_ev_tx: ev_tx,
+                                stream_ev_rx: ev_rx,
+                            });
+                            eprintln!("[kaze] new UDP session {sid:#x} from {peer}");
+                        }
+                        if let Some(st) = sessions.get_mut(&sid) {
+                            let known=st.addr_paths.contains_key(&peer); let pid = if let Some(existing) = st.addr_paths.get(&peer) {
+                                existing.clone()
+                            } else {
+                                let idx = st.addr_paths.len(); if idx>=16 {continue;}
+                                let pid = format!("udp-{idx}");
+                                st.addr_paths.insert(peer, pid.clone());
+                                st.path_addrs.insert(pid.clone(), peer);
+                                st.session.attach_carrier(pid.clone(), "udp".into());
+                                pid
+                            };
+                            if !st.session.on_packet(pkt, &pid, now){
+                                if !known{
+                                    st.addr_paths.remove(&peer);
+                                    st.path_addrs.remove(&pid);
+                                    st.session.carriers.remove(&pid);
+                                    st.session.path_mgr.paths.remove(&pid);
+                                    st.session.metrics.paths.remove(&pid);
+                                }
+                                continue;
+                            }
+                            flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                        }
+                    }
+                }
+            }
+            Some((sid, pkt, out_tx)) = tls_in_rx.recv() => {
+                let now = mono_secs(origin);
+                if let Ok(hdr) = SessionHeader::unpack(&pkt) {
+                    if !sessions.contains_key(&sid) && hdr.msg_type == MsgType::HandshakeInit {
+                            if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,&pkt){continue;}
+                        let (ev_tx, ev_rx) = mpsc::channel(256);
+                        let sess = KazeSession::new(
+                            false,
+                            cfg.clone(),
+                            Some(sid),
+                            cap::ALL_V1,
+                            false,
+                            None,
+                        );
+                        sessions.insert(sid, ServerSessionState {
+                            session: sess,backend:backend.clone(), pending:None,created:now,
+                            path_addrs: HashMap::new(),
+                            addr_paths: HashMap::new(),
+                            tls_tx: Some(out_tx.clone()),
+                            streams: HashMap::new(),
+                            stream_ev_tx: ev_tx,
+                            stream_ev_rx: ev_rx,
+                        });
+                        eprintln!("[kaze] new TLS session {sid:#x}");
+                    }
+                    if let Some(st) = sessions.get_mut(&sid) {
+
+                        if !st.session.carriers.contains_key("tls") {
+                            st.session.attach_carrier("tls".into(), "tcp_tls".into());
+                        }
+                        if !st.session.on_packet(&pkt, "tls", now){continue;} st.tls_tx=Some(out_tx);
+                        flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    }
+                }
+            }
+            Some(ip_pkt) = tun_rx.recv() => {
+                let now = mono_secs(origin);
+                for st in sessions.values_mut() {
+                    if st.session.handshake_complete {
+                        st.session.send_datagram(&ip_pkt, now, None);
+                        flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    }
+                }
+            }
+            _ = tick_ms_int.tick() => {
+                let now = mono_secs(origin);
+                for st in sessions.values_mut() {
+                    while retry_event(&mut st.session,&mut st.pending,now){
+                        let Ok(ev)=st.stream_ev_rx.try_recv() else {break};
+                        st.pending=Some(ev);
+                    }
+                    st.session.tick_ms(now);
+                    flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                }
+            }
+            _ = tick_sec_int.tick() => {
+                let now = mono_secs(origin);
+                let mut combined_prom = String::new();
+                for st in sessions.values_mut() {
+                    st.session.tick_sec(now);
+                    flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    combined_prom = st.session.metrics.prometheus_text();
+                }
+                if !combined_prom.is_empty() {
+                    *metrics_text.lock().await = combined_prom;
+                }
+                if score_interval > 0.0 && now - last_score >= score_interval {
+                    last_score = now;
+                    for (sid, st) in &sessions {
+                        eprintln!("[kaze] session={sid:#x} {}", st.session.metrics.snapshot_json());
+                    }
+                }
+                sessions.retain(|sid, st| {
+                    if st.session.timed_out || (!st.session.handshake_complete && now-st.created>12.0) {
+                        eprintln!("[kaze] session {sid:#x} timed out");
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            _ = tick_10s_int.tick() => {
+                let now = mono_secs(origin);
+                for st in sessions.values_mut() {
+                    let _ = st.session.tick_10sec(now, false);
+                    flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("[kaze] server shutting down");
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn flush_server_session(
+    st: &mut ServerSessionState,
+    udp: &UdpSocket,
+    tun: Option<&TunDevice>,
+    fixed_target: Option<&str>,
+    allow_dial: bool,
+    now: f64,
+) {
+    while let Some(dgram) = st.session.delivered_datagrams.pop_front() {
+        if let Some(dev) = tun {
+            let _ = dev.send(&dgram).await;
+        } else {
+            st.session.send_datagram(&dgram, now, None);
+        }
+    }
+
+    let stream_ids: Vec<u32> = st.session.delivered_stream_data.keys().copied().collect();
+    for sid in stream_ids {
+        let mut bytes = Vec::new();
+        if let Some(q) = st.session.delivered_stream_data.get_mut(&sid) {
+            while let Some(b) = q.pop_front() {
+                bytes.push(b);
+            }
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        let entry = st.streams.entry(sid).or_insert_with(|| ActiveStream {
+            decoder: StreamFrameDecoder::default(),
+            opened: false,
+            tx_to_tcp: None,
+        });
+        entry.decoder.push(&bytes);
+        while let Some(frame) = entry.decoder.next_frame() {
+            if !entry.opened {
+                entry.opened = true;
+                let dial = frame.starts_with(b"DIAL");
+                let dest = if frame == b"OPEN" {
+                    fixed_target.map(|s| s.to_string())
+                } else if allow_dial && frame.starts_with(b"DIAL") {
+                    String::from_utf8(frame[4..].to_vec()).ok()
+                } else {
+                    None
+                };
+                if let Some(addr) = dest {
+                    let (tx_to_tcp, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(256);
+                    entry.tx_to_tcp = Some(tx_to_tcp);
+                    let ev_tx = st.stream_ev_tx.clone();
+                    tokio::spawn(async move {
+                        match tokio::time::timeout(
+                            Duration::from_secs(10),
+                            TcpStream::connect(&addr),
+                        )
+                        .await
+                        {
+                            Ok(Ok(tcp)) => {
+                                if dial {
+                                    let _ =
+                                        ev_tx.send(StreamEvent::Data(sid, socks_reply(0))).await;
+                                }
+                                spawn_tcp_bridge(sid, tcp, rx_from_tunnel, ev_tx);
+                            }
+                            _ => {
+                                if dial {
+                                    let _ =
+                                        ev_tx.send(StreamEvent::Data(sid, socks_reply(5))).await;
+                                }
+                                eprintln!("[kaze] stream {sid} dial failed");
+                                let _ = ev_tx.send(StreamEvent::Closed(sid)).await;
+                            }
+                        }
+                    });
+                } else {
+                    if dial {
+                        let _ = st
+                            .stream_ev_tx
+                            .try_send(StreamEvent::Data(sid, socks_reply(2)));
+                    }
+                    let _ = st.stream_ev_tx.try_send(StreamEvent::Closed(sid));
+                }
+            } else if frame.is_empty() {
+                if let Some(tx) = entry.tx_to_tcp.take() {
+                    let _ = tx.send(Vec::new()).await;
+                }
+            } else if let Some(tx) = &entry.tx_to_tcp {
+                let _ = tx.send(frame).await;
+            }
+        }
+    }
+
+    while let Some((pid, pkt)) = st.session.outbox.pop_front() {
+        if pid == "tls" {
+            if let Some(tx) = &st.tls_tx {
+                let _ = tx.send(pkt).await;
+            }
+        } else if pid == "fake" {
+            if let Some(socket) = &st.backend {
+                let _ = socket.send(&pkt).await;
+            }
+        } else if let Some(addr) = st.path_addrs.get(&pid) {
+            let _ = udp.send_to(&pkt, addr).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Client Mode
+// ---------------------------------------------------------------------------
+
+struct ClientIncomingTcp {
+    stream_id: u32,
+    init_cmd: Vec<u8>,
+    tcp: TcpStream,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_client(
+    server: String,
+    tls_server: Option<String>,
+    transport: String,
+    paths: usize,
+    psk: Vec<u8>,
+    listen: Option<String>,
+    socks5_bind: Option<String>,
+    tun_name: Option<String>,
+    tun_cidr: Option<String>,
+    tun_mtu: usize,
+    tier: usize,
+    ca: Option<PathBuf>,
+    server_name: String,
+    memory_file: Option<PathBuf>,
+    metrics_bind: Option<String>,
+    score_interval: f64,
+    max_mbps: f64,
+    bench: bool,
+    bench_seconds: f64,
+    bench_settle: f64,
+    bench_size: usize,
+    bench_mbps: f64,
+) -> Result<(), String> {
+    let origin = Instant::now();
+    let mut cfg = build_config(psk, tier, max_mbps)?;
+    let backend = if transport == "tls" {
+        None
+    } else {
+        sidecar().await?
+    };
+    cfg.carrier.allow_faketcp = backend.is_some();
+    if !(1..=16).contains(&paths)
+        || (bench
+            && (!(16..=60000).contains(&bench_size)
+                || !bench_seconds.is_finite()
+                || bench_seconds <= 0.0
+                || !bench_settle.is_finite()
+                || bench_settle < 0.0
+                || !bench_mbps.is_finite()
+                || bench_mbps <= 0.0))
+    {
+        return Err("invalid paths or benchmark arguments".into());
+    }
+    if transport != "udp" && ca.is_none() {
+        return Err("TLS requires --ca".into());
+    }
+    let mem_store = PathMemoryStore::new(cfg.resume.memory_ttl_s, memory_file);
+
+    let mut session =
+        KazeSession::new(true, cfg.clone(), None, cap::ALL_V1, false, Some(mem_store));
+
+    let mut udp_sockets: HashMap<String, Arc<UdpSocket>> = HashMap::new();
+    let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<(String, Vec<u8>)>(512);
+    let num_paths = paths.clamp(1, 16);
+    if transport == "udp" || transport == "auto" {
+        let remote: SocketAddr = tokio::net::lookup_host(&server)
+            .await
+            .map_err(|e| format!("resolve {server}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("no address for {server}"))?;
+        for i in 0..num_paths {
+            let pid = format!("udp-{i}");
+            let sock = UdpSocket::bind(if remote.is_ipv4() {
+                "0.0.0.0:0"
+            } else {
+                "[::]:0"
+            })
+            .await
+            .map_err(|e| format!("bind udp path {pid}: {e}"))?;
+            sock.connect(remote)
+                .await
+                .map_err(|e| format!("connect {pid} -> {remote}: {e}"))?;
+            let sock = Arc::new(sock);
+            session.attach_carrier(pid.clone(), "udp".into());
+            udp_sockets.insert(pid.clone(), sock.clone());
+
+            let tx = udp_in_tx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                while let Ok(n) = sock.recv(&mut buf).await {
+                    if tx.send((pid.clone(), buf[..n].to_vec())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    }
+
+    if let Some(sock) = backend {
+        session.attach_carrier("fake".into(), "faketcp".into());
+        udp_sockets.insert("fake".into(), sock.clone());
+        let tx = udp_in_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = sock.recv(&mut buf).await {
+                if tx.send(("fake".into(), buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut tls_out_tx: Option<mpsc::Sender<Vec<u8>>> = None;
+    let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<Vec<u8>>(512);
+    if transport != "udp" {
+        let taddr = tls_server.clone().unwrap_or_else(|| server.clone());
+        let connector = build_tls_connector(ca.as_ref())?;
+        let tcp = TcpStream::connect(&taddr)
+            .await
+            .map_err(|e| format!("TLS TCP connect {taddr}: {e}"))?;
+        let _ = tcp.set_nodelay(true);
+        let sni = rustls::pki_types::ServerName::try_from(server_name.clone())
+            .map_err(|e| format!("invalid SNI {server_name}: {e}"))?;
+        let tls = connector
+            .connect(sni, tcp)
+            .await
+            .map_err(|e| format!("TLS 1.3 handshake {taddr}: {e}"))?;
+        let (mut rd, mut wr) = tokio::io::split(tls);
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
+        tokio::spawn(async move {
+            while let Some(pkt) = out_rx.recv().await {
+                let mut frame = Vec::with_capacity(2 + pkt.len());
+                frame.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
+                frame.extend_from_slice(&pkt);
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(15), wr.write_all(&frame)).await,
+                    Ok(Ok(()))
+                ) {
+                    break;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut len_buf = [0u8; 2];
+            loop {
+                if rd.read_exact(&mut len_buf).await.is_err() {
+                    break;
+                }
+                let len = u16::from_be_bytes(len_buf) as usize;
+                let mut pkt = vec![0u8; len];
+                if rd.read_exact(&mut pkt).await.is_err() {
+                    break;
+                }
+                if tls_in_tx.send(pkt).await.is_err() {
+                    break;
+                }
+            }
+        });
+        session.attach_carrier("tls".into(), "tcp_tls".into());
+        tls_out_tx = Some(out_tx);
+    }
+
+    let local_ip = udp_sockets
+        .get("udp-0")
+        .and_then(|sock| sock.local_addr().ok())
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
+    let net_fp = PathMemoryStore::compute_fingerprint("default", &local_ip, &transport, &server);
+    let now0 = mono_secs(origin);
+    let _ = session.apply_careful_resume(&server, &net_fp, wall_secs());
+
+    let init_pid = if transport == "tls" {
+        "tls".to_string()
+    } else {
+        "udp-0".to_string()
+    };
+    session.send_hello(&init_pid, now0);
+    flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+
+    let hs_deadline = Instant::now() + Duration::from_secs(10);
+    let mut retry_int = tokio::time::interval(Duration::from_millis(200));
+    while !session.handshake_complete {
+        if Instant::now() >= hs_deadline {
+            return Err("handshake timed out after 10s".into());
+        }
+        tokio::select! {
+            Some((pid, pkt)) = udp_in_rx.recv() => {
+                let now = mono_secs(origin);
+                session.on_packet(&pkt, &pid, now);
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            Some(pkt) = tls_in_rx.recv() => {
+                let now = mono_secs(origin);
+                session.on_packet(&pkt, "tls", now);
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            _ = retry_int.tick() => {
+                let now = mono_secs(origin);
+                session.tick_ms(now);
+                if !session.handshake_complete {
+                    let fallback=transport=="auto" && session.response.is_none() && now-now0>3.0;
+                    session.send_hello(if fallback{"tls"}else{&init_pid}, now);
+                }
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+        }
+    }
+    eprintln!(
+        "[kaze] client handshake complete (sid={:#x}, epoch={}, caps={:#x})",
+        session.session_id, session.epoch, session.negotiated_caps
+    );
+
+    let metrics_text = Arc::new(Mutex::new(String::new()));
+    if let Some(mbind) = metrics_bind {
+        spawn_metrics_server(mbind, metrics_text.clone()).await;
+    }
+
+    let tun = if let Some(name) = tun_name {
+        let dev = TunDevice::open(&name, tun_cidr.as_deref(), tun_mtu)
+            .map_err(|e| format!("open TUN {name} failed: {e}"))?;
+        eprintln!("[kaze] client TUN {} ready (mtu={})", dev.name, tun_mtu);
+        Some(Arc::new(dev))
+    } else {
+        None
+    };
+
+    let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(256);
+    if let Some(dev) = tun.clone() {
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match dev.recv(&mut buf).await {
+                    Ok(n) if n > 0 => {
+                        if tun_tx.send(buf[..n].to_vec()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(_) => continue,
+                    Err(e) => {
+                        eprintln!("[kaze] TUN read error: {e}");
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    let (new_tcp_tx, mut new_tcp_rx) = mpsc::channel::<ClientIncomingTcp>(128);
+    let next_sid = Arc::new(std::sync::atomic::AtomicU32::new(1));
+
+    if let Some(laddr) = listen {
+        let listener = TcpListener::bind(&laddr)
+            .await
+            .map_err(|e| format!("TCP listen {laddr} failed: {e}"))?;
+        eprintln!("[kaze] client TCP forward listening on {laddr}");
+        let tx = new_tcp_tx.clone();
+        let next_sid = next_sid.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let sid = next_sid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if tx
+                    .send(ClientIncomingTcp {
+                        stream_id: sid,
+                        init_cmd: b"OPEN".to_vec(),
+                        tcp,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    }
+
+    if let Some(saddr) = socks5_bind {
+        let listener = TcpListener::bind(&saddr)
+            .await
+            .map_err(|e| format!("SOCKS5 listen {saddr} failed: {e}"))?;
+        eprintln!("[kaze] client SOCKS5 proxy listening on {saddr}");
+        let tx = new_tcp_tx.clone();
+        let next_sid = next_sid.clone();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let tx = tx.clone();
+                let next_sid = next_sid.clone();
+                tokio::spawn(async move {
+                    match socks5::accept_socks5_connect(&mut tcp).await {
+                        Ok(target) => {
+                            let sid = next_sid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let mut cmd = b"DIAL".to_vec();
+                            cmd.extend_from_slice(target.as_bytes());
+                            let _ = tx
+                                .send(ClientIncomingTcp {
+                                    stream_id: sid,
+                                    init_cmd: cmd,
+                                    tcp,
+                                })
+                                .await;
+                        }
+                        Err(e) => {
+                            eprintln!("[kaze] SOCKS5 handshake error: {e}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    let bench_start = mono_secs(origin);
+    let mut bench_seq: u64 = 0;
+    let mut bench_sent: HashMap<u64, f64> = HashMap::new();
+    let mut bench_rtts_ms: Vec<f64> = Vec::new();
+    let mut bench_rx_bytes: u64 = 0;
+    let bench_interval_us = if bench && bench_mbps > 0.0 {
+        let bps = bench_mbps * 1_000_000.0;
+        let pps = (bps / (bench_size.max(16) as f64 * 8.0)).max(1.0);
+        ((1_000_000.0 / pps) as u64).max(100)
+    } else {
+        10_000
+    };
+    let mut bench_tick = tokio::time::interval(Duration::from_micros(bench_interval_us));
+
+    let mut last_save = 0.0;
+    let mut pending = None;
+    let mut accepted = 0u64;
+    let mut active_streams: HashMap<u32, ActiveStream> = HashMap::new();
+    let (stream_ev_tx, mut stream_ev_rx) = mpsc::channel::<StreamEvent>(256);
+    let mut tick_ms_int = tokio::time::interval(Duration::from_millis(5));
+    let mut tick_sec_int = tokio::time::interval(Duration::from_secs(1));
+    let mut tick_10s_int = tokio::time::interval(Duration::from_secs(1));
+    let mut last_score = mono_secs(origin);
+
+    loop {
+        if bench {
+            let elapsed = mono_secs(origin) - bench_start;
+            if elapsed >= bench_seconds + bench_settle {
+                break;
+            }
+        }
+
+        tokio::select! {
+            Some((pid, pkt)) = udp_in_rx.recv() => {
+                let now = mono_secs(origin);
+                session.on_packet(&pkt, &pid, now);
+                drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            Some(pkt) = tls_in_rx.recv() => {
+                let now = mono_secs(origin);
+                session.on_packet(&pkt, "tls", now);
+                drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            Some(ip_pkt) = tun_rx.recv() => {
+                let now = mono_secs(origin);
+                session.send_datagram(&ip_pkt, now, None);
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            Some(conn) = new_tcp_rx.recv(), if pending.is_none() => {
+                let now = mono_secs(origin);
+                let (tx_to_tcp, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(256);
+                active_streams.insert(conn.stream_id, ActiveStream {
+                    decoder: StreamFrameDecoder::default(),
+                    opened: true,
+                    tx_to_tcp: Some(tx_to_tcp),
+                });
+                pending=Some(StreamEvent::Data(conn.stream_id,conn.init_cmd));retry_event(&mut session,&mut pending,now);
+                spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone());
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            Some(ev) = stream_ev_rx.recv(), if pending.is_none() => {
+                pending=Some(ev);
+                retry_event(&mut session,&mut pending,mono_secs(origin));
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            _ = bench_tick.tick(), if bench => {
+                let now = mono_secs(origin);
+                if now - bench_start < bench_seconds {
+                    bench_seq += 1;
+                    let mut payload = vec![0xA5u8; bench_size.max(16)];
+                    payload[0..8].copy_from_slice(&bench_seq.to_be_bytes());
+                    let paths:Vec<_>=session.path_mgr.paths.iter().filter(|(_,p)|p.active).map(|(k,_)|k.clone()).collect();
+                    let path=paths.get((bench_seq as usize-1)%paths.len().max(1)).map(String::as_str);
+                    if session.send_datagram(&payload, now, path) {
+                        accepted+=1;bench_sent.insert(bench_seq, now);
+                    }
+                    flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                }
+            }
+            _ = tick_ms_int.tick() => {
+                let now = mono_secs(origin);
+                session.tick_ms(now); if session.timed_out{return Err("session timed out".into())} retry_event(&mut session,&mut pending,now);
+                drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            _ = tick_sec_int.tick() => {
+                let now = mono_secs(origin);
+                session.tick_sec(now);
+                *metrics_text.lock().await = session.metrics.prometheus_text();
+                if score_interval > 0.0 && now - last_score >= score_interval {
+                    last_score = now;
+                    eprintln!("[kaze] {}", session.metrics.snapshot_json());
+                }
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            _ = tick_10s_int.tick() => {
+                let now = mono_secs(origin);
+                let _ = session.tick_10sec(now, now-session.last_rx>session.cfg.keepalive_s*2.0);
+                if now-last_save>=10.0{session.save_path_memory(&server, &net_fp, wall_secs());last_save=now;}
+                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+            }
+            _ = tokio::signal::ctrl_c() => {
+                session.save_path_memory(&server, &net_fp, wall_secs());
+                eprintln!("[kaze] client shutting down");
+                break;
+            }
+        }
+    }
+
+    if bench {
+        session.save_path_memory(&server, &net_fp, wall_secs());
+        bench_rtts_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let pct = |p: f64| -> f64 {
+            if bench_rtts_ms.is_empty() {
+                0.0
+            } else {
+                let idx = ((bench_rtts_ms.len() as f64 - 1.0) * p).round() as usize;
+                bench_rtts_ms[idx.min(bench_rtts_ms.len() - 1)]
+            }
+        };
+        let sent_n = accepted;
+        let recv_n = bench_rtts_ms.len() as u64;
+        let loss_pct = if sent_n > 0 {
+            (sent_n.saturating_sub(recv_n) as f64 / sent_n as f64) * 100.0
+        } else {
+            0.0
+        };
+        let goodput_mbps = (bench_rx_bytes as f64 * 8.0) / (bench_seconds.max(0.001) * 1_000_000.0);
+        let wire_mbps = (session.metrics.wire_bytes_sent as f64 * 8.0)
+            / (bench_seconds.max(0.001) * 1_000_000.0);
+        let out = serde_json::json!({
+            "mode": "bench",
+            "carrier": session.carrier_mgr.active_carrier,
+            "paths": session.path_mgr.paths.values().filter(|p|p.active).count(),
+            "sent": sent_n, "backpressure":bench_seq-accepted,
+            "received": recv_n,
+            "loss_pct": (loss_pct * 100.0).round() / 100.0,
+            "goodput_mbps": (goodput_mbps * 1000.0).round() / 1000.0,
+            "wire_mbps": (wire_mbps * 1000.0).round() / 1000.0,
+            "amplification": (session.metrics.wire_amplification_ratio() * 1000.0).round() / 1000.0,
+            "p50_ms": (pct(0.50) * 100.0).round() / 100.0,
+            "p95_ms": (pct(0.95) * 100.0).round() / 100.0,
+            "p99_ms": (pct(0.99) * 100.0).round() / 100.0,
+        });
+        println!("{}", serde_json::to_string(&out).unwrap());
+        if recv_n == 0 {
+            return Err("no benchmark echoes".into());
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drain_client_rx(
+    session: &mut KazeSession,
+    tun: Option<&TunDevice>,
+    active_streams: &mut HashMap<u32, ActiveStream>,
+    bench: bool,
+    bench_sent: &mut HashMap<u64, f64>,
+    bench_rtts_ms: &mut Vec<f64>,
+    bench_rx_bytes: &mut u64,
+    now: f64,
+) {
+    while let Some(dgram) = session.delivered_datagrams.pop_front() {
+        if bench && dgram.len() >= 8 {
+            let seq = u64::from_be_bytes(dgram[0..8].try_into().unwrap());
+            if let Some(t0) = bench_sent.remove(&seq) {
+                bench_rtts_ms.push((now - t0) * 1000.0);
+                *bench_rx_bytes += dgram.len() as u64;
+            }
+        } else if let Some(dev) = tun {
+            let _ = dev.send(&dgram).await;
+        }
+    }
+
+    let sids: Vec<u32> = session.delivered_stream_data.keys().copied().collect();
+    for sid in sids {
+        let mut bytes = Vec::new();
+        if let Some(q) = session.delivered_stream_data.get_mut(&sid) {
+            while let Some(b) = q.pop_front() {
+                bytes.push(b);
+            }
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        if let Some(entry) = active_streams.get_mut(&sid) {
+            entry.decoder.push(&bytes);
+            while let Some(frame) = entry.decoder.next_frame() {
+                if frame.is_empty() {
+                    if let Some(tx) = entry.tx_to_tcp.take() {
+                        let _ = tx.send(Vec::new()).await;
+                    }
+                } else if let Some(tx) = &entry.tx_to_tcp {
+                    let _ = tx.send(frame).await;
+                }
+            }
+        }
+    }
+}
+
+async fn flush_client_outbox(
+    session: &mut KazeSession,
+    udp_sockets: &HashMap<String, Arc<UdpSocket>>,
+    tls_out: Option<&mpsc::Sender<Vec<u8>>>,
+) {
+    while let Some((pid, pkt)) = session.outbox.pop_front() {
+        if pid == "tls" {
+            if let Some(tx) = tls_out {
+                let _ = tx.send(pkt).await;
+            }
+        } else if let Some(sock) = udp_sockets.get(&pid) {
+            let _ = sock.send(&pkt).await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint
+// ---------------------------------------------------------------------------
+
+#[tokio::main]
+#[allow(deprecated)]
+async fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cli = Cli::parse();
+    let res = match cli.cmd {
+        Command::Server {
+            bind,
+            tls_bind,
+            transport,
+            psk,
+            target,
+            allow_dial,
+            tun,
+            tun_cidr,
+            tun_mtu,
+            tier,
+            cert,
+            key,
+            metrics,
+            score,
+            max_mbps,
+        } => match resolve_psk(psk) {
+            Ok(psk_bytes) => {
+                run_server(
+                    bind, tls_bind, transport, psk_bytes, target, allow_dial, tun, tun_cidr,
+                    tun_mtu, tier, cert, key, metrics, score, max_mbps,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        },
+        Command::Client {
+            server,
+            tls_server,
+            transport,
+            paths,
+            psk,
+            listen,
+            socks5,
+            tun,
+            tun_cidr,
+            tun_mtu,
+            tier,
+            ca,
+            server_name,
+            memory,
+            metrics,
+            score,
+            max_mbps,
+            bench,
+            seconds,
+            settle,
+            size,
+            mbps,
+        } => match resolve_psk(psk) {
+            Ok(psk_bytes) => {
+                run_client(
+                    server,
+                    tls_server,
+                    transport,
+                    paths,
+                    psk_bytes,
+                    listen,
+                    socks5,
+                    tun,
+                    tun_cidr,
+                    tun_mtu,
+                    tier,
+                    ca,
+                    server_name,
+                    memory,
+                    metrics,
+                    score,
+                    max_mbps,
+                    bench,
+                    seconds,
+                    settle,
+                    size,
+                    mbps,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        },
+    };
+    if let Err(e) = res {
+        eprintln!("[kaze] error: {e}");
+        std::process::exit(1);
+    }
+}

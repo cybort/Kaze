@@ -9,3 +9,5 @@ dist/
 *.key
 .env
 *.jsonl
+/target/
+/packages/

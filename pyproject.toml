@@ -7,7 +7,7 @@ name = "kaze-tunnel"
 version = "0.2.0"
 requires-python = ">=3.11"
 dependencies = ["cryptography>=43"]
-readme = "README.md"
+readme = "PYTHON.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
 

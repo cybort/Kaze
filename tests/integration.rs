@@ -1,0 +1,345 @@
+//! Comprehensive integration tests verifying all 7 architectural constraints of Kaze v2.
+
+use std::collections::BTreeMap;
+
+use kaze::config::{FecHarqConfig, KazeConfig};
+use kaze::control::PathMemoryStore;
+use kaze::fec::ReedSolomonCodec;
+use kaze::mtu::{MtuBudget, PadOrSplit, SizeBlackholeProber};
+use kaze::session::KazeSession;
+use kaze::wire::cap;
+
+fn test_psk() -> Vec<u8> {
+    (0u8..32)
+        .map(|i| i.wrapping_mul(7).wrapping_add(13))
+        .collect()
+}
+
+fn make_pair() -> (KazeSession, KazeSession) {
+    let cfg = KazeConfig::new(test_psk()).unwrap();
+    let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL_V1, false, None);
+    let mut server = KazeSession::new(
+        false,
+        cfg,
+        Some(client.session_id),
+        cap::ALL_V1,
+        false,
+        None,
+    );
+    client.attach_carrier("udp-0".into(), "udp".into());
+    server.attach_carrier("udp-0".into(), "udp".into());
+
+    // 4-way handshake: INIT -> RESP -> FINISH -> READY
+    client.send_hello("udp-0", 10.0);
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.01);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.02);
+    }
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.03);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.04);
+    }
+    assert!(client.handshake_complete, "client handshake must complete");
+    assert!(server.handshake_complete, "server handshake must complete");
+    (client, server)
+}
+
+#[test]
+fn test_1_reliability_stratification_datagram_vs_stream() {
+    let (mut client, mut server) = make_pair();
+
+    // Send 10 datagrams, drop #3 -> DatagramBearer MUST NOT retransmit, delivers others immediately
+    for i in 0..10u32 {
+        let payload = format!("dgram-{i}");
+        assert!(client.send_datagram(payload.as_bytes(), 11.0 + i as f64 * 0.01, None));
+    }
+    let mut idx = 0usize;
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        idx += 1;
+        if idx == 3 {
+            continue;
+        }
+        server.on_packet(&pkt, &pid, 11.05 + idx as f64 * 0.005);
+    }
+    server.tick_ms(11.30);
+    assert!(
+        server.delivered_datagrams.len() >= 8,
+        "datagrams should deliver without HoL blocking (got {})",
+        server.delivered_datagrams.len()
+    );
+    assert_eq!(
+        client.metrics.stream_retransmits, 0,
+        "datagram loss must never trigger stream ARQ"
+    );
+
+    // Send stream data across 2 chunks, drop first chunk -> StreamBearer MUST retransmit and deliver in order
+    assert!(client.send_stream(1, b"hello-", 12.0));
+    assert!(client.send_stream(1, b"world!", 12.01));
+    let mut dropped_first = false;
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        if !dropped_first {
+            dropped_first = true;
+            continue;
+        }
+        server.on_packet(&pkt, &pid, 12.02);
+    }
+    // Flush server SACK and deliver back to client
+    server.tick_ms(12.03);
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 12.04);
+    }
+    // Advance past stall_timeout_s so client retransmits dropped segment
+    client.tick_ms(13.50);
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 13.52);
+    }
+    server.tick_ms(13.55);
+    let delivered: Vec<u8> = server
+        .delivered_stream_data
+        .get(&1)
+        .map(|q| q.iter().copied().collect())
+        .unwrap_or_default();
+    assert_eq!(delivered, b"hello-world!");
+    assert!(client.metrics.stream_retransmits >= 1);
+}
+
+#[test]
+fn test_2_fec_rs_recovery_and_policer_rollback() {
+    // Verify RS-FEC (k=4, m=2) recovers any 2 lost data shards (0-based parity indices 0, 1 -> shard indices 4, 5)
+    let shards: Vec<Vec<u8>> = (0..4)
+        .map(|i| (0..64).map(|j| ((i * 31 + j * 17) & 0xFF) as u8).collect())
+        .collect();
+    let parities = ReedSolomonCodec::encode_parity(&shards, &[0, 1]);
+    assert_eq!(parities.len(), 2);
+
+    let mut received: BTreeMap<usize, Vec<u8>> = BTreeMap::new();
+    // Lose shard 0 and shard 2; keep shards 1, 3, and parity 4 (p_idx=0), 5 (p_idx=1)
+    received.insert(1, shards[1].clone());
+    received.insert(3, shards[3].clone());
+    received.insert(4, parities[&0].clone());
+    received.insert(5, parities[&1].clone());
+
+    let recovered = ReedSolomonCodec::decode(4, &received).expect("RS decode must succeed");
+    assert_eq!(recovered[0], shards[0]);
+    assert_eq!(recovered[2], shards[2]);
+
+    // Verify FEC rollback under policer (goodput drops after tier upgrade -> rolls back)
+    let mut cfg = KazeConfig::new(test_psk()).unwrap();
+    cfg.fec = FecHarqConfig {
+        initial_tier: 0,
+        ..FecHarqConfig::default()
+    };
+    let mut sess = KazeSession::new(true, cfg, None, cap::ALL_V1, false, None);
+    let ((_k1, m1), policer1) = sess
+        .fec_ctrl
+        .evaluate(100.0, 0.15, 2.0, 0.90, &mut sess.metrics);
+    assert!(
+        m1 > 0 && !policer1,
+        "FEC should upgrade tier on random loss"
+    );
+    let ((_k2, m2), policer2) = sess
+        .fec_ctrl
+        .evaluate(103.0, 0.25, 2.0, 0.40, &mut sess.metrics);
+    assert_eq!(m2, 0, "FEC must roll back when goodput drops after upgrade");
+    assert!(policer2, "rollback should emit policer congestion signal");
+    assert!(
+        sess.metrics
+            .loop_triggers
+            .get("fec:rollback_policer")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
+}
+
+#[test]
+fn test_3_multipath_pinning_and_per_path_telemetry() {
+    let (mut client, mut server) = make_pair();
+    client.attach_carrier("udp-1".into(), "udp".into());
+    server.attach_carrier("udp-1".into(), "udp".into());
+
+    client
+        .path_mgr
+        .record_rtt("udp-0", 20.0, &mut client.metrics);
+    client
+        .path_mgr
+        .record_rtt("udp-1", 150.0, &mut client.metrics);
+
+    let p1 = client
+        .path_mgr
+        .select_pinned_path(None, &mut client.metrics);
+    let p2 = client
+        .path_mgr
+        .select_pinned_path(p1.as_deref(), &mut client.metrics);
+    assert_eq!(p1.as_deref(), Some("udp-0"));
+    assert_eq!(
+        p2.as_deref(),
+        Some("udp-0"),
+        "stream must stay pinned to best path"
+    );
+
+    let alt = client
+        .path_mgr
+        .alternate_path_for_stall("udp-0", &mut client.metrics);
+    assert_eq!(alt, "udp-1");
+    assert_ne!(
+        client.metrics.paths["udp-0"].srtt_ms,
+        client.metrics.paths["udp-1"].srtt_ms
+    );
+}
+
+#[test]
+fn test_4_mtu_budget_and_blackhole_probing() {
+    let budget = MtuBudget::compute("udp", 1420, 20, 64).unwrap();
+    assert!(budget.max_inner_payload_bytes() > 1100);
+    assert!(budget.max_inner_payload_bytes() < 1420);
+
+    let mut prober = SizeBlackholeProber::new(true, 12, 0.2, Some(42));
+    prober.add_blackhole_range(900, 1100);
+    assert!(prober.is_blackholed(1000));
+    assert!(!prober.is_blackholed(700));
+
+    let advice = prober.advise_padding_or_split(920, &budget);
+    assert!(
+        !matches!(advice, PadOrSplit::Pass),
+        "blackholed packet size must receive Pad or Split advice"
+    );
+}
+
+#[test]
+fn test_5_make_before_break_migration() {
+    let (mut client, mut server) = make_pair();
+    client.attach_carrier("tls".into(), "tcp_tls".into());
+    server.attach_carrier("tls".into(), "tcp_tls".into());
+
+    let old_epoch = client.epoch;
+    let new_epoch = client
+        .initiate_migration("tls", 20.0)
+        .expect("migrate init");
+    assert_eq!(new_epoch, old_epoch + 1);
+
+    for _ in 0..4 {
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 20.05);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 20.10);
+        }
+    }
+    assert_eq!(client.epoch, new_epoch);
+    assert_eq!(server.epoch, new_epoch);
+
+    assert!(client.send_datagram(b"post-migration-ok", 20.20, Some("tls")));
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 20.25);
+    }
+    assert_eq!(
+        server.delivered_datagrams.pop_front().as_deref(),
+        Some(&b"post-migration-ok"[..])
+    );
+}
+
+#[test]
+fn test_6_careful_resume_and_dirty_cache_guard() {
+    let cfg = KazeConfig::new(test_psk()).unwrap();
+    let mut sess = KazeSession::new(true, cfg, None, cap::ALL_V1, false, None);
+    sess.attach_carrier("udp-0".into(), "udp".into());
+    sess.path_mgr.record_rtt("udp-0", 30.0, &mut sess.metrics);
+
+    let fp1 =
+        PathMemoryStore::compute_fingerprint("wlan0", "192.168.1.10", "192.168.1.1", "1.2.3.4");
+    let fp2 = PathMemoryStore::compute_fingerprint("rmnet0", "10.0.0.5", "10.0.0.1", "5.6.7.8");
+
+    sess.save_path_memory("srv:9000", &fp1, 100.0);
+
+    assert!(sess.apply_careful_resume("srv:9000", &fp1, 120.0).is_some());
+    assert!(sess.apply_careful_resume("srv:9000", &fp2, 125.0).is_none());
+    assert!(sess.apply_careful_resume("srv:9000", &fp1, 900.0).is_none());
+}
+
+#[test]
+fn test_7_observability_prometheus_and_json() {
+    let (client, _) = make_pair();
+    let prom = client.metrics.prometheus_text();
+    assert!(prom.contains("kaze_wire_amplification_ratio"));
+    assert!(prom.contains("kaze_bearers_datagrams_delivered"));
+    let snap = client.metrics.snapshot_json();
+    assert!(snap.get("paths").is_some());
+}
+
+#[test]
+fn high_rtt_no_spurious_retries() {
+    let (mut a, mut b) = make_pair();
+    for _ in 0..100 {
+        assert!(a.send_stream(1, b"x", 11.0));
+    }
+    while let Some((pid, pkt)) = a.outbox.pop_front() {
+        assert!(b.on_packet(&pkt, &pid, 11.06));
+    }
+    a.tick_ms(11.10);
+    while let Some((pid, pkt)) = b.outbox.pop_front() {
+        assert!(a.on_packet(&pkt, &pid, 11.12));
+    }
+    assert_eq!(a.streams[&1].acked, 100);
+    assert_eq!(a.metrics.stream_retransmits, 0);
+    assert_eq!(a.path_mgr.paths["udp-0"].loss_rate, 0.0);
+}
+
+#[test]
+fn authentication_and_replay() {
+    let (mut a, mut b) = make_pair();
+    let mut wrong = KazeSession::new(
+        true,
+        KazeConfig::new(vec![42; 32]).unwrap(),
+        None,
+        cap::ALL_V1,
+        false,
+        None,
+    );
+    let mut fresh = KazeSession::new(
+        false,
+        KazeConfig::new(test_psk()).unwrap(),
+        None,
+        cap::ALL_V1,
+        false,
+        None,
+    );
+    fresh.attach_carrier("udp-0".into(), "udp".into());
+    assert!(!fresh.on_packet(&wrong.build_handshake_init().unwrap(), "udp-0", 11.0));
+    assert!(!fresh.handshake_complete);
+    assert!(a.send_datagram(b"once", 11.0, None));
+    let (pid, pkt) = a.outbox.pop_front().unwrap();
+    for n in 0..pkt.len() {
+        assert!(!b.on_packet(&pkt[..n], &pid, 11.1));
+    }
+    assert!(b.on_packet(&pkt, &pid, 11.1));
+    assert!(!b.on_packet(&pkt, &pid, 11.2));
+    assert_eq!(b.delivered_datagrams.len(), 1);
+}
+
+#[test]
+fn sidecar_round_trip() {
+    let (mut a, mut b) = make_pair();
+    for peer in [&mut a, &mut b] {
+        peer.cfg.carrier.allow_faketcp = true;
+        peer.attach_carrier("fake".into(), "faketcp".into());
+    }
+    for (time, kind) in [(11.0, "faketcp"), (60.0, "udp")] {
+        assert!(a.tick_10sec(time, true).is_none());
+        assert_eq!(a.tick_10sec(time + 13.0, true).as_deref(), Some(kind));
+        for _ in 0..3 {
+            while let Some((pid, pkt)) = a.outbox.pop_front() {
+                assert!(b.on_packet(&pkt, &pid, time + 13.1));
+            }
+            while let Some((pid, pkt)) = b.outbox.pop_front() {
+                assert!(a.on_packet(&pkt, &pid, time + 13.2));
+            }
+        }
+        assert_eq!(b.carrier_mgr.active_carrier, kind);
+        assert_eq!(a.epoch, b.epoch);
+    }
+}

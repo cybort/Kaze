@@ -1,0 +1,247 @@
+//! Session-layer X25519 + PSK HKDF-SHA256 + ChaCha20-Poly1305 AEAD, dual-session migration proof,
+//! and sliding replay window.
+
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
+use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
+use rand::rngs::OsRng;
+use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const AEAD_TAG_SIZE: usize = 16;
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+    mac.update(data);
+    let out = mac.finalize().into_bytes();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn generate_ephemeral_keypair() -> (StaticSecret, [u8; 32]) {
+    let priv_key = StaticSecret::random_from_rng(OsRng);
+    let pub_key = PublicKey::from(&priv_key).to_bytes();
+    (priv_key, pub_key)
+}
+
+#[derive(Clone)]
+pub struct SessionKeys {
+    pub tx_key: [u8; 32],
+    pub rx_key: [u8; 32],
+    pub migration_key: [u8; 32],
+}
+
+pub fn derive_session_keys(
+    private_key: &StaticSecret,
+    peer_pub_bytes: &[u8; 32],
+    psk: &[u8],
+    session_id: u64,
+    is_client: bool,
+) -> SessionKeys {
+    let peer_pub = PublicKey::from(*peer_pub_bytes);
+    let shared = private_key.diffie_hellman(&peer_pub);
+
+    let mut salt = Vec::with_capacity(40);
+    salt.extend_from_slice(&session_id.to_be_bytes());
+    let psk_hash = Sha256::digest(psk);
+    salt.extend_from_slice(&psk_hash);
+
+    let hk = Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
+    let mut okm = [0u8; 96];
+    hk.expand(b"kaze-v2-session-keys", &mut okm)
+        .expect("HKDF expand 96 bytes");
+
+    let mut c2s = [0u8; 32];
+    let mut s2c = [0u8; 32];
+    let mut mig = [0u8; 32];
+    c2s.copy_from_slice(&okm[0..32]);
+    s2c.copy_from_slice(&okm[32..64]);
+    mig.copy_from_slice(&okm[64..96]);
+
+    if is_client {
+        SessionKeys {
+            tx_key: c2s,
+            rx_key: s2c,
+            migration_key: mig,
+        }
+    } else {
+        SessionKeys {
+            tx_key: s2c,
+            rx_key: c2s,
+            migration_key: mig,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SessionCipher {
+    pub keys: SessionKeys,
+    tx: ChaCha20Poly1305,
+    rx: ChaCha20Poly1305,
+}
+
+impl SessionCipher {
+    pub fn new(keys: SessionKeys) -> Self {
+        let tx = ChaCha20Poly1305::new((&keys.tx_key).into());
+        let rx = ChaCha20Poly1305::new((&keys.rx_key).into());
+        Self { keys, tx, rx }
+    }
+
+    #[inline]
+    fn make_nonce(epoch: u32, pkt_num: u64) -> [u8; 12] {
+        let mut n = [0u8; 12];
+        n[0..4].copy_from_slice(&epoch.to_be_bytes());
+        n[4..12].copy_from_slice(&pkt_num.to_be_bytes());
+        n
+    }
+
+    pub fn seal(&self, epoch: u32, pkt_num: u64, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+        let nonce_bytes = Self::make_nonce(epoch, pkt_num);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        self.tx
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .expect("ChaCha20-Poly1305 encrypt")
+    }
+
+    pub fn open(
+        &self,
+        epoch: u32,
+        pkt_num: u64,
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, &'static str> {
+        let nonce_bytes = Self::make_nonce(epoch, pkt_num);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        self.rx
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| "AEAD tag verification failed")
+    }
+
+    pub fn make_migration_proof(
+        &self,
+        session_id: u64,
+        old_epoch: u32,
+        new_epoch: u32,
+        carrier_name: &str,
+        nonce: &[u8],
+    ) -> [u8; 32] {
+        let mut msg = Vec::with_capacity(16 + carrier_name.len() + nonce.len());
+        msg.extend_from_slice(&session_id.to_be_bytes());
+        msg.extend_from_slice(&old_epoch.to_be_bytes());
+        msg.extend_from_slice(&new_epoch.to_be_bytes());
+        msg.extend_from_slice(carrier_name.as_bytes());
+        msg.extend_from_slice(nonce);
+        hmac_sha256(&self.keys.migration_key, &msg)
+    }
+}
+
+/// Sliding anti-replay / deduplication bitmap window (supports up to 4096 bits).
+#[derive(Debug, Clone)]
+pub struct ReplayWindow {
+    width: usize,
+    high: i64,
+    words: Vec<u64>,
+}
+
+impl ReplayWindow {
+    pub fn new(width: usize) -> Self {
+        let n_words = (width + 63) / 64;
+        Self {
+            width,
+            high: -1,
+            words: vec![0u64; n_words],
+        }
+    }
+
+    pub fn high(&self) -> i64 {
+        self.high
+    }
+
+    fn shift_left(&mut self, shift: usize) {
+        if shift >= self.width {
+            self.words.fill(0);
+            return;
+        }
+        let word_shift = shift / 64;
+        let bit_shift = shift % 64;
+        let n = self.words.len();
+        for i in (0..n).rev() {
+            let mut val = 0u64;
+            if i >= word_shift {
+                val |= self.words[i - word_shift] << bit_shift;
+                if bit_shift > 0 && i >= word_shift + 1 {
+                    val |= self.words[i - word_shift - 1] >> (64 - bit_shift);
+                }
+            }
+            self.words[i] = val;
+        }
+        let rem = self.width % 64;
+        if rem != 0 {
+            let mask = (1u64 << rem) - 1;
+            if let Some(last) = self.words.last_mut() {
+                *last &= mask;
+            }
+        }
+    }
+
+    fn get_bit(&self, idx: usize) -> bool {
+        (self.words[idx / 64] & (1u64 << (idx % 64))) != 0
+    }
+
+    fn set_bit(&mut self, idx: usize) {
+        self.words[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    pub fn accept(&mut self, n: u64) -> bool {
+        if n > i64::MAX as u64 {
+            return false;
+        }
+        let ni = n as i64;
+        if ni > self.high {
+            let diff = if self.high < 0 {
+                self.width
+            } else {
+                (ni - self.high) as usize
+            };
+            self.shift_left(diff);
+            self.set_bit(0);
+            self.high = ni;
+            return true;
+        }
+        let offset = (self.high - ni) as usize;
+        if offset >= self.width || self.get_bit(offset) {
+            return false;
+        }
+        self.set_bit(offset);
+        true
+    }
+}
