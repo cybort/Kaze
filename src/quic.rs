@@ -267,6 +267,49 @@ fn open_app_with_dcid_len(psk: &[u8], packet: &[u8], dcid_len: usize) -> Option<
         .map(|p| p.to_vec())
 }
 
+fn open_app_recovering_dcid_len(
+    psk: &[u8],
+    packet: &[u8],
+    preferred: Option<usize>,
+) -> Option<(usize, Vec<u8>)> {
+    let mut tried = [false; 21];
+    let mut try_len = |len: usize| -> Option<(usize, Vec<u8>)> {
+        if !(1..=20).contains(&len) || tried[len] {
+            return None;
+        }
+        tried[len] = true;
+        open_app_with_dcid_len(psk, packet, len).map(|frame| (len, frame))
+    };
+    if let Some(len) = preferred {
+        if let Some(found) = try_len(len) {
+            return Some(found);
+        }
+    }
+    for len in [8usize, 16, 12] {
+        if let Some(found) = try_len(len) {
+            return Some(found);
+        }
+    }
+    for len in 8..=20 {
+        if let Some(found) = try_len(len) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn remember_dcid_len(
+    dcid_lens: &mut std::collections::HashMap<SocketAddr, usize>,
+    peer: SocketAddr,
+    dcid_len: usize,
+) {
+    const MAX_DCID_LEN_ENTRIES: usize = 4096;
+    if dcid_lens.len() >= MAX_DCID_LEN_ENTRIES && !dcid_lens.contains_key(&peer) {
+        return;
+    }
+    dcid_lens.insert(peer, dcid_len);
+}
+
 pub fn serve(
     bind: &str,
     psk: Vec<u8>,
@@ -299,10 +342,7 @@ pub fn serve(
                     if let Ok((dcid, crypto)) = open_initial(pkt, true) {
                         if let Ok(hello) = chrome::parse_handshake_hello(&crypto, true) {
                             if chrome::looks_like_kaze(&psk, &hello) {
-                                if dcid_lens.len() >= 4096 && !dcid_lens.contains_key(&peer) {
-                                    dcid_lens.clear();
-                                }
-                                dcid_lens.insert(peer, dcid.len());
+                                remember_dcid_len(&mut dcid_lens, peer, dcid.len());
                                 let reply = protect_initial(&dcid, &hello.raw, false);
                                 let _ = sock.send_to(&reply, peer).await;
                                 if let Some(id) = identity.as_ref() {
@@ -318,8 +358,10 @@ pub fn serve(
                     }
                     continue;
                 }
-                let dcid_len = dcid_lens.get(&peer).copied().unwrap_or(8);
-                if let Some(frame) = open_app_with_dcid_len(&psk, pkt, dcid_len) {
+                let preferred = dcid_lens.get(&peer).copied();
+                if let Some((dcid_len, frame)) = open_app_recovering_dcid_len(&psk, pkt, preferred)
+                {
+                    remember_dcid_len(&mut dcid_lens, peer, dcid_len);
                     if let Ok(h) = SessionHeader::unpack(&frame) {
                         let dcid = pkt.get(1..1 + dcid_len).unwrap_or(&[]).to_vec();
                         let key = (peer, dcid.clone());
@@ -598,6 +640,33 @@ mod tests {
         assert_ne!(&a[9..17], &b[9..17]);
         assert_eq!(open_app(&psk, &a).as_deref(), Some(&b"one"[..]));
         assert_eq!(open_app(&psk, &b).as_deref(), Some(&b"two"[..]));
+    }
+
+    #[test]
+    fn safari_short_header_recovers_without_peer_mapping() {
+        let psk = [3u8; 32];
+        let dcid = [9u8; 16];
+        let packet = seal_app(&psk, &dcid, 2, b"safari");
+        assert!(open_app(&psk, &packet).is_none());
+        let (len, frame) = open_app_recovering_dcid_len(&psk, &packet, None).unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(frame, b"safari");
+        let (len, frame) = open_app_recovering_dcid_len(&psk, &packet, Some(8)).unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(frame, b"safari");
+    }
+
+    #[test]
+    fn dcid_len_table_keeps_existing_safari_mapping_at_capacity() {
+        let mut table = std::collections::HashMap::new();
+        let safari_peer: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        remember_dcid_len(&mut table, safari_peer, 16);
+        for i in 0..4096 {
+            let peer: SocketAddr = format!("127.0.0.1:{}", 20000 + i).parse().unwrap();
+            remember_dcid_len(&mut table, peer, 8);
+        }
+        assert_eq!(table.get(&safari_peer).copied(), Some(16));
+        assert!(table.len() <= 4096);
     }
 
     #[tokio::test]
@@ -879,5 +948,148 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(&resp[..n], b"non-kaze-udp-probe");
+    }
+
+    #[tokio::test]
+    async fn safari_quic_survives_peer_port_rebind() {
+        use crate::profile::{HandshakeProfile, SafariProfile};
+        use crate::wire::MsgType;
+
+        let dir = std::env::temp_dir().join(format!("kaze-quic-rebind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("openssl")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        std::fs::write(
+            dir.join("ext"),
+            "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n",
+        )
+        .unwrap();
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=TestCA",
+            "-keyout",
+            dir.join("ca.key").to_str().unwrap(),
+            "-out",
+            dir.join("ca.pem").to_str().unwrap(),
+        ]);
+        run(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            dir.join("key.pem").to_str().unwrap(),
+            "-out",
+            dir.join("csr.pem").to_str().unwrap(),
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            dir.join("csr.pem").to_str().unwrap(),
+            "-CA",
+            dir.join("ca.pem").to_str().unwrap(),
+            "-CAkey",
+            dir.join("ca.key").to_str().unwrap(),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            dir.join("ext").to_str().unwrap(),
+            "-out",
+            dir.join("cert.pem").to_str().unwrap(),
+        ]);
+        let identity =
+            crate::tls13::load_server_identity(&dir.join("cert.pem"), &dir.join("key.pem"))
+                .unwrap();
+
+        let probe_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind_addr = probe_sock.local_addr().unwrap();
+        drop(probe_sock);
+
+        let psk = vec![7u8; 32];
+        let (srv_tx, mut srv_rx) = mpsc::channel(32);
+        serve(
+            &bind_addr.to_string(),
+            psk.clone(),
+            Some(identity),
+            None,
+            srv_tx,
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            while let Some((_sid, frame, out_tx)) = srv_rx.recv().await {
+                let _ = out_tx.send(frame).await;
+            }
+        });
+
+        let profile = Arc::new(SafariProfile);
+        let spec = profile.quic_spec();
+        let keys = HelloKeys::generate().unwrap();
+        let mut dcid = vec![0u8; spec.dcid_len];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut dcid);
+        let mut scid = vec![0u8; spec.scid_len];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut scid);
+        let hello = profile.build_quic_hello_with_scid(&psk, "localhost", &keys, &scid);
+        let initial = protect_initial_with_params(
+            &dcid,
+            &scid,
+            &hello.raw,
+            true,
+            spec.version,
+            spec.initial_packet_number,
+            spec.initial_datagram_len,
+        );
+
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        first.send_to(&initial, bind_addr).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), first.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        open_initial(&buf[..n], false).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), first.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let hdr = SessionHeader {
+            major: crate::wire::PROTOCOL_MAJOR,
+            msg_type: MsgType::Keepalive,
+            epoch: 1,
+            session_id: 0x51f1,
+            pkt_num: 1,
+        };
+        let mut frame = hdr.pack().to_vec();
+        frame.extend_from_slice(b"rebind");
+        let sealed = seal_app(&psk, &dcid, 2, &frame);
+
+        let rebound = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        rebound.send_to(&sealed, bind_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rebound.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let echoed = open_app_with_dcid_len(&psk, &buf[..n], dcid.len()).unwrap();
+        assert_eq!(echoed, frame);
     }
 }

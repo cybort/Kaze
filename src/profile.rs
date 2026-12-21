@@ -803,6 +803,15 @@ fn grease() -> u16 {
     GREASE[(rand::random::<u8>() as usize) % GREASE.len()]
 }
 
+fn grease_distinct(exclude: u16) -> u16 {
+    loop {
+        let value = grease();
+        if value != exclude {
+            return value;
+        }
+    }
+}
+
 fn push_u16(buf: &mut Vec<u8>, v: u16) {
     buf.extend_from_slice(&v.to_be_bytes());
 }
@@ -1042,16 +1051,17 @@ fn render_extensions(
         shuffle(&mut rendered);
     }
 
-    let leading = if grease_policy.first_extension {
-        Some(ext(grease(), &[]))
+    let leading_grease = grease_policy.first_extension.then(grease);
+    let trailing_grease = if grease_policy.last_extension {
+        Some(match leading_grease {
+            Some(lead) => grease_distinct(lead),
+            None => grease(),
+        })
     } else {
         None
     };
-    let trailing = if grease_policy.last_extension {
-        Some(ext(grease(), &[0]))
-    } else {
-        None
-    };
+    let leading = leading_grease.map(|kind| ext(kind, &[]));
+    let trailing = trailing_grease.map(|kind| ext(kind, &[0]));
 
     let fixed_ext_bytes: usize = leading.as_ref().map_or(0, Vec::len)
         + trailing.as_ref().map_or(0, Vec::len)
@@ -1400,6 +1410,10 @@ mod tests {
         assert!(is_grease(hello.cipher_suites[0]));
         assert!(is_grease(hello.extensions.first().unwrap().0));
         assert!(is_grease(hello.extensions.last().unwrap().0));
+        assert_ne!(
+            hello.extensions.first().unwrap().0,
+            hello.extensions.last().unwrap().0
+        );
         assert_eq!(hello.alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
         assert!(hello
             .key_shares
@@ -1503,6 +1517,10 @@ mod tests {
         // Leading and trailing GREASE extensions
         assert!(is_grease(hello.extensions.first().unwrap().0));
         assert!(is_grease(hello.extensions.last().unwrap().0));
+        assert_ne!(
+            hello.extensions.first().unwrap().0,
+            hello.extensions.last().unwrap().0
+        );
 
         // Fixed Safari non-GREASE extension order
         let non_grease: Vec<u16> = hello
@@ -1621,5 +1639,29 @@ mod tests {
         assert_ne!(cq, fq);
         assert_ne!(cq, sq);
         assert_ne!(fq, sq);
+    }
+
+    #[test]
+    fn chrome_and_safari_keep_distinct_grease_extensions() {
+        let keys = HelloKeys::generate().unwrap();
+        for _ in 0..64 {
+            for hello in [
+                ChromeProfile.build_tcp_hello(&[9u8; 32], "example.com", &keys),
+                SafariProfile.build_tcp_hello(&[9u8; 32], "example.com", &keys),
+            ] {
+                let kinds: Vec<u16> = hello.extensions.iter().map(|(k, _)| *k).collect();
+                let mut unique = kinds.clone();
+                unique.sort_unstable();
+                unique.dedup();
+                assert_eq!(
+                    unique.len(),
+                    kinds.len(),
+                    "duplicate extension types: {kinds:?}"
+                );
+                assert!(is_grease(kinds[0]));
+                assert!(is_grease(*kinds.last().unwrap()));
+                assert_ne!(kinds[0], *kinds.last().unwrap());
+            }
+        }
     }
 }
