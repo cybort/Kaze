@@ -70,16 +70,47 @@ UDP、QUIC、TLS 和 fake-TCP 都支持 1–16 个连续端口。路径数取端
 
 中继的 `--bind` 与 `--upstream` 都可以是端口段；上游若只给一个端口，则所有入口都转到该端口。只在客户端和服务端配置 PSK。中继按入口端口、来源地址和端口维护最多 256 个映射，客户端静默 60 秒后回收。中继能看到地址、时间、包长和公开帧头，无法解密会话载荷。来源 IP 筛选不能认证发送者，请另外限制网络访问。该模式用于 Kaze，两端及中继均未验证与 tsubasa 的协议互通。
 
-### QUIC、TLS、Chrome 外形与 fake-TCP
+### QUIC、TLS、浏览器外形（Chrome / Firefox / Safari）与 fake-TCP
 
 ```bash
 ./kaze server --bind 127.0.0.1:9000-9003 --transport auto --cert server.pem --key server.key --fallback 127.0.0.1:443 --target 127.0.0.1:8000
-./kaze client --server 127.0.0.1:9000-9003 --transport auto --ca ca.pem --server-name localhost --listen 127.0.0.1:8080
+./kaze client --server 127.0.0.1:9000-9003 --transport auto --ca ca.pem --server-name localhost --profile firefox --listen 127.0.0.1:8080
 ```
 
---transport udp 为默认值。tls 只接收 TLS 流量。auto 同时监听 UDP 与 TLS 端口段。--server-name 必须匹配证书 SAN。TLS 内仍有 PSK 认证和会话加密。
+--transport udp 为默认值。tls 只接收 TLS 流量。auto 同时监听 UDP 与 TLS 端口段。--server-name 必须匹配证书 SAN。TLS 内仍有 PSK 认证和会话加密。将 `--transport auto` 改为 `--transport quic` 即可使用 QUIC 端口段。
 
-将上面两条命令的 `--transport auto` 同时改为 `--transport quic` 即可使用 QUIC 端口段。TLS ClientHello 按 Chrome 158 抓包特征构造：GREASE、扩展乱序、ALPN `h2`/`http/1.1`、密钥份额 X25519MLKEM768 与 X25519，JA4 为 `t13d1517h2_8daaf6152771_cb7bf5808d99`。QUIC Initial 使用版本 1、8 字节 DCID、空 SCID、从 1 开始的包序号，并把数据报填充到 1250 字节，内部 ClientHello 使用 ALPN `h3` 与 Chrome 传输参数。外层在 1 个往返内完成后量子混合密钥就绪。服务端用 `--fallback` 把无法通过 PSK 识别的 TCP/TLS 或 UDP/QUIC 探测透明转到真实网站，探测方看到的是该网站的证书与响应。
+客户端通过 `--profile chrome|firefox|safari`（或环境变量 `KAZE_PROFILE`，大小写不敏感，默认 `chrome`）选择握手外形，服务端自动识别并承接所有内置与自定义外形，无需额外配置：
+
+| 外形 | TLS JA4 | TLS 特征 | QUIC JA4 / Initial 特征 |
+| --- | --- | --- | --- |
+| `chrome` | `t13d1517h2_8daaf6152771_cb7bf5808d99` | Chrome 158：GREASE、扩展乱序、15 套件、ALPN `h2`/`http/1.1`、ECH GREASE、`trust_anchors`、X25519MLKEM768 | `q13d0312h3_55b375c5d22e_0013de7f128d`；v1、8B DCID、空 SCID、PN 1、1250B |
+| `firefox` | `t13d1715h2_5b57614c22b0_3d5424432f57` | 现代 Firefox NSS：无 GREASE、固定扩展顺序、17 套件、`delegated_credentials`、`record_size_limit`、`padding`、X25519MLKEM768 | `q13d0311h3_55b375c5d22e_21b3f4070d39`；v1、8B DCID、8B SCID、PN 0、1337B（Neqo） |
+| `safari` | `t13d2014h2_a09f3c656075_bc9697111b83` | 现代 Safari（Apple BoringSSL）：首尾 GREASE、固定扩展顺序、20 套件、`supported_versions` 含 GREASE、zlib 证书压缩、`padding`、X25519MLKEM768 | `q13d0311h3_55b375c5d22e_736b64557567`；v1、16B DCID、8B SCID、PN 0、1200B（Apple QUIC） |
+
+所有外形均在 1 个往返内完成 X25519MLKEM768 后量子混合密钥就绪。服务端用 `--fallback` 把无法通过 PSK 识别的 TCP/TLS 或 UDP/QUIC 探测透明转到真实网站，探测方看到的是该网站的证书与响应。
+
+#### 扩展自定义外形接口
+
+核心外形抽象位于 [`src/profile.rs`](src/profile.rs)，提供公共 trait `HandshakeProfile` 与注册表 `ProfileRegistry`：
+
+```rust
+use kaze::profile::{HandshakeProfile, ProfileRegistry, QuicProfileSpec, TlsProfileSpec};
+use std::sync::Arc;
+
+struct MyProfile;
+impl HandshakeProfile for MyProfile {
+    fn name(&self) -> &'static str { "my-browser" }
+    fn description(&self) -> &'static str { "Custom browser profile" }
+    fn tls_spec(&self) -> TlsProfileSpec { /* 套件、GREASE、扩展顺序、ALPN、key_share 等 */ todo!() }
+    fn quic_spec(&self) -> QuicProfileSpec { /* QUIC 版本、DCID/SCID、PN、填充、传输参数等 */ todo!() }
+}
+
+let mut registry = ProfileRegistry::with_builtins();
+registry.register(Arc::new(MyProfile));
+let profile = registry.resolve("my-browser")?;
+```
+
+接入 `tls13::client_handshake_with_profile` 与 `quic::client_with_profile` 即可复用完整握手、证书校验与回落路径，无需修改核心 TLS/QUIC 代码。
 
 `--transport faketcp` 使用仓库内实现的 fake-TCP。报文按 Linux 协议栈构造：TTL 64、IPv4 DF、窗口 64240、SYN 选项顺序 MSS / SACK Permitted / Timestamps / NOP / Window Scale，并维护序列号与确认号。Linux 在具备 `CAP_NET_RAW` 时走原始套接字；Windows 在存在 `WinDivert.dll` 时走 WinDivert。无上述权限时可用 `KAZE_FAKETCP_USERSPACE=1` 在本机用 UDP 承载同样的 IP/TCP 报文，便于测试。服务端与客户端都接受真实线路上的端口段。
 

@@ -1,6 +1,7 @@
 //! Chrome-shaped TLS 1.3 with X25519MLKEM768 completed in one round trip.
 use crate::chrome::{self, ClientHello, HelloKeys, GROUP_X25519_MLKEM768};
 use crate::crypto::constant_time_eq;
+use crate::profile::{ChromeProfile, HandshakeProfile};
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -682,11 +683,11 @@ pub async fn server_handshake(
     let (s_key, s_iv) = traffic_keys(&s_hs);
     let (c_key, c_iv) = traffic_keys(&c_hs);
 
-    let alpn = if hello.quic {
-        b"h3".as_slice()
-    } else {
-        b"h2".as_slice()
-    };
+    let alpn = hello
+        .alpn
+        .first()
+        .map(|a| a.as_slice())
+        .unwrap_or(if hello.quic { b"h3" } else { b"h2" });
     let ee = encrypted_extensions(alpn);
     transcript.extend_from_slice(&ee);
     let cert = certificate_msg(&identity.certs);
@@ -740,13 +741,23 @@ pub async fn server_handshake(
 }
 
 pub async fn client_handshake(
-    mut tcp: TcpStream,
+    tcp: TcpStream,
     psk: &[u8],
     server_name: &str,
     ca: Option<&std::path::Path>,
 ) -> Result<TlsStream, String> {
+    client_handshake_with_profile(tcp, psk, server_name, ca, &ChromeProfile).await
+}
+
+pub async fn client_handshake_with_profile(
+    mut tcp: TcpStream,
+    psk: &[u8],
+    server_name: &str,
+    ca: Option<&std::path::Path>,
+    profile: &dyn HandshakeProfile,
+) -> Result<TlsStream, String> {
     let keys = HelloKeys::generate()?;
-    let hello = chrome::build_tcp_hello(psk, server_name, &keys);
+    let hello = profile.build_tcp_hello(psk, server_name, &keys);
     let mut rec = vec![0x16, 0x03, 0x01];
     rec.extend_from_slice(&(hello.raw.len() as u16).to_be_bytes());
     rec.extend_from_slice(&hello.raw);
@@ -834,7 +845,10 @@ pub async fn client_handshake(
     let s_ap = derive_secret(&master, "s ap traffic", &transcript);
     let (write_key, write_iv) = traffic_keys(&c_ap);
     let (read_key, read_iv) = traffic_keys(&s_ap);
-    eprintln!("[kaze] TLS group X25519MLKEM768 1-RTT");
+    eprintln!(
+        "[kaze] TLS group X25519MLKEM768 1-RTT profile={}",
+        profile.name()
+    );
     Ok(TlsStream {
         tcp,
         read_key,
@@ -1042,5 +1056,175 @@ mod tests {
         assert!(client_handshake(tcp, &[1u8; 32], "localhost", None)
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn firefox_and_safari_tls_handshakes_are_1rtt_pq_with_fallback() {
+        use crate::profile::{FirefoxProfile, HandshakeProfile, SafariProfile};
+        let dir = std::env::temp_dir().join(format!("kaze-tls-profiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        make_certs(&dir);
+        let identity = load_server_identity(&dir.join("cert.pem"), &dir.join("key.pem")).unwrap();
+        let fallback_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fallback_addr = fallback_srv.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = fallback_srv.accept().await.unwrap();
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await.unwrap();
+            let _ = s.write_all(&buf[..n]).await;
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let psk = vec![6u8; 32];
+        let server = tokio::spawn({
+            let psk = psk.clone();
+            let identity = identity.clone();
+            async move {
+                // Handle 2 Kaze profiles (firefox, safari) + 1 non-Kaze fallback probe
+                for expected_prefix in ["t13d1715h2_", "t13d2014h2_"] {
+                    let (mut tcp, _) = listener.accept().await.unwrap();
+                    let (rec, hello) = read_client_hello(&mut tcp).await.unwrap();
+                    assert!(peek_is_kaze(&psk, &hello));
+                    assert!(
+                        crate::profile::ja4(&hello).starts_with(expected_prefix),
+                        "unexpected ja4: {}",
+                        crate::profile::ja4(&hello)
+                    );
+                    let mut tls = server_handshake(tcp, &rec, &hello, &identity)
+                        .await
+                        .unwrap();
+                    let msg = tls.read_frame().await.unwrap();
+                    tls.write_frame(&msg).await.unwrap();
+                }
+                // Non-Kaze probe routed to fallback
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let probe = crate::fallback::read_tcp_probe(&mut tcp).await.unwrap();
+                let ours = crate::chrome::parse_client_hello(&probe)
+                    .ok()
+                    .is_some_and(|h| peek_is_kaze(&psk, &h));
+                assert!(!ours);
+                let _ = crate::fallback::splice_tcp(tcp, &probe, &fallback_addr.to_string()).await;
+            }
+        });
+
+        let profiles: [&dyn HandshakeProfile; 2] = [&FirefoxProfile, &SafariProfile];
+        for (i, prof) in profiles.iter().enumerate() {
+            let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let mut tls = client_handshake_with_profile(
+                tcp,
+                &psk,
+                "localhost",
+                Some(&dir.join("ca.pem")),
+                *prof,
+            )
+            .await
+            .unwrap();
+            let payload = format!("hello-{}", prof.name());
+            tls.write_frame(payload.as_bytes()).await.unwrap();
+            assert_eq!(tls.read_frame().await.unwrap(), payload.as_bytes());
+            assert!(i < 2);
+        }
+
+        // Non-Kaze probe gets echoed by fallback server
+        let mut raw = tokio::net::TcpStream::connect(addr).await.unwrap();
+        raw.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        let mut resp = [0u8; 32];
+        let n = raw.read(&mut resp).await.unwrap();
+        assert_eq!(&resp[..n], b"GET / HTTP/1.0\r\n\r\n");
+        drop(raw);
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_registered_profile_completes_tls_handshake() {
+        use crate::profile::{
+            ExtensionOrder, GreasePolicy, HandshakeProfile, ProfileRegistry, QuicProfileSpec,
+            TlsExtensionSpec, TlsProfileSpec, EXT_EXTENDED_MASTER_SECRET,
+            EXT_PSK_KEY_EXCHANGE_MODES, GROUP_SECP256R1, GROUP_X25519, GROUP_X25519_MLKEM768,
+        };
+        use std::sync::Arc;
+
+        struct CustomEdgeProfile;
+        impl HandshakeProfile for CustomEdgeProfile {
+            fn name(&self) -> &'static str {
+                "custom-test"
+            }
+            fn description(&self) -> &'static str {
+                "Custom test profile"
+            }
+            fn tls_spec(&self) -> TlsProfileSpec {
+                TlsProfileSpec {
+                    cipher_suites: vec![0x1301, 0x1302, 0x1303, 0xc02f],
+                    supported_groups: vec![GROUP_X25519_MLKEM768, GROUP_X25519, GROUP_SECP256R1],
+                    key_share_groups: vec![GROUP_X25519_MLKEM768, GROUP_X25519],
+                    signature_algorithms: vec![0x0804, 0x0403],
+                    alpn: vec![b"h2".to_vec()],
+                    supported_versions: vec![0x0304],
+                    grease: GreasePolicy::default(),
+                    extension_order: ExtensionOrder::Fixed,
+                    extensions: vec![
+                        TlsExtensionSpec::Sni,
+                        TlsExtensionSpec::Raw {
+                            kind: EXT_EXTENDED_MASTER_SECRET,
+                            body: vec![],
+                        },
+                        TlsExtensionSpec::SupportedGroups,
+                        TlsExtensionSpec::Alpn,
+                        TlsExtensionSpec::SignatureAlgorithms,
+                        TlsExtensionSpec::KeyShare,
+                        TlsExtensionSpec::Raw {
+                            kind: EXT_PSK_KEY_EXCHANGE_MODES,
+                            body: vec![1, 1],
+                        },
+                        TlsExtensionSpec::SupportedVersions,
+                    ],
+                }
+            }
+            fn quic_spec(&self) -> QuicProfileSpec {
+                crate::profile::ChromeProfile.quic_spec()
+            }
+        }
+
+        let mut reg = ProfileRegistry::with_builtins();
+        reg.register(Arc::new(CustomEdgeProfile));
+        let resolved = reg.resolve("CUSTOM-TEST").unwrap();
+
+        let dir = std::env::temp_dir().join(format!("kaze-tls-custom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        make_certs(&dir);
+        let identity = load_server_identity(&dir.join("cert.pem"), &dir.join("key.pem")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let psk = vec![11u8; 32];
+        let server = tokio::spawn({
+            let psk = psk.clone();
+            async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let (rec, hello) = read_client_hello(&mut tcp).await.unwrap();
+                assert!(peek_is_kaze(&psk, &hello));
+                assert_eq!(hello.cipher_suites, vec![0x1301, 0x1302, 0x1303, 0xc02f]);
+                let mut tls = server_handshake(tcp, &rec, &hello, &identity)
+                    .await
+                    .unwrap();
+                let frame = tls.read_frame().await.unwrap();
+                tls.write_frame(&frame).await.unwrap();
+            }
+        });
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut tls = client_handshake_with_profile(
+            tcp,
+            &psk,
+            "localhost",
+            Some(&dir.join("ca.pem")),
+            resolved.as_ref(),
+        )
+        .await
+        .unwrap();
+        tls.write_frame(b"custom-ok").await.unwrap();
+        assert_eq!(tls.read_frame().await.unwrap(), b"custom-ok");
+        server.await.unwrap();
     }
 }

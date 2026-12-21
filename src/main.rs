@@ -139,6 +139,9 @@ enum Command {
         /// TLS SNI server name
         #[arg(long, default_value = "localhost")]
         server_name: String,
+        /// Handshake camouflage profile: chrome, firefox, safari (defaults to KAZE_PROFILE or chrome)
+        #[arg(long)]
+        profile: Option<String>,
         /// Careful Resume path memory JSON file
         #[arg(long)]
         memory: Option<PathBuf>,
@@ -172,6 +175,15 @@ enum Command {
 // ---------------------------------------------------------------------------
 // Helpers: PSK, Time, Framing, TLS, Metrics HTTP Server
 // ---------------------------------------------------------------------------
+
+fn resolve_profile_arg(
+    cli_profile: Option<String>,
+) -> Result<Arc<dyn kaze::HandshakeProfile>, String> {
+    let raw = cli_profile
+        .or_else(|| std::env::var("KAZE_PROFILE").ok())
+        .unwrap_or_else(|| "chrome".to_string());
+    kaze::profile::resolve_profile(&raw)
+}
 
 fn resolve_psk(arg: Option<String>) -> Result<Vec<u8>, String> {
     let raw = arg
@@ -985,6 +997,7 @@ async fn run_client(
     tier: usize,
     ca: Option<PathBuf>,
     server_name: String,
+    profile: Arc<dyn kaze::HandshakeProfile>,
     memory_file: Option<PathBuf>,
     metrics_bind: Option<String>,
     score_interval: f64,
@@ -1075,11 +1088,12 @@ async fn run_client(
     let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<Vec<u8>>(512);
     if transport == "quic" {
         tls_out_tx = Some(
-            quic::client(
+            quic::client_with_profile(
                 &server,
                 &server_name,
                 cfg.psk.clone(),
                 ca.clone(),
+                profile.clone(),
                 tls_in_tx.clone(),
             )
             .await?,
@@ -1125,7 +1139,14 @@ async fn run_client(
             match TcpStream::connect(remote).await {
                 Ok(tcp) => {
                     let _ = tcp.set_nodelay(true);
-                    match tls13::client_handshake(tcp, &cfg.psk, &server_name, ca.as_deref()).await
+                    match tls13::client_handshake_with_profile(
+                        tcp,
+                        &cfg.psk,
+                        &server_name,
+                        ca.as_deref(),
+                        profile.as_ref(),
+                    )
+                    .await
                     {
                         Ok(tls) => {
                             connected = Some(tls);
@@ -1428,11 +1449,12 @@ async fn run_client(
                                 retry = retry.wrapping_add(1);
                                 let remote = remotes[retry % remotes.len()];
                                 if transport == "quic" {
-                                    if let Ok(tx) = quic::client(
+                                    if let Ok(tx) = quic::client_with_profile(
                                         &remote.to_string(),
                                         &server_name,
                                         cfg.psk.clone(),
                                         ca.clone(),
+                                        profile.clone(),
                                         tls_in_tx.clone(),
                                     )
                                     .await
@@ -1440,11 +1462,12 @@ async fn run_client(
                                         tls_out_tx = Some(tx);
                                     }
                                 } else if let Ok(tcp) = TcpStream::connect(remote).await {
-                                    if let Ok(tls) = tls13::client_handshake(
+                                    if let Ok(tls) = tls13::client_handshake_with_profile(
                                         tcp,
                                         &cfg.psk,
                                         &server_name,
                                         ca.as_deref(),
+                                        profile.as_ref(),
                                     )
                                     .await
                                     {
@@ -1681,6 +1704,7 @@ async fn main() {
             tier,
             ca,
             server_name,
+            profile,
             memory,
             metrics,
             score,
@@ -1690,8 +1714,8 @@ async fn main() {
             settle,
             size,
             mbps,
-        } => match resolve_psk(psk) {
-            Ok(psk_bytes) => {
+        } => match (resolve_psk(psk), resolve_profile_arg(profile)) {
+            (Ok(psk_bytes), Ok(profile_impl)) => {
                 run_client(
                     server,
                     tls_server,
@@ -1706,6 +1730,7 @@ async fn main() {
                     tier,
                     ca,
                     server_name,
+                    profile_impl,
                     memory,
                     metrics,
                     score,
@@ -1718,7 +1743,7 @@ async fn main() {
                 )
                 .await
             }
-            Err(e) => Err(e),
+            (Err(e), _) | (_, Err(e)) => Err(e),
         },
     };
     if let Err(e) = res {

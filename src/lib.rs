@@ -11,6 +11,7 @@ pub mod fec;
 pub mod metrics;
 pub mod mtu;
 pub mod ports;
+pub mod profile;
 pub mod quic;
 pub mod session;
 pub mod socks5;
@@ -19,6 +20,9 @@ pub mod tun;
 pub mod wire;
 
 pub use config::KazeConfig;
+pub use profile::{
+    ChromeProfile, FirefoxProfile, HandshakeProfile, ProfileRegistry, SafariProfile,
+};
 pub use session::KazeSession;
 pub use wire::cap;
 mod stripe;
