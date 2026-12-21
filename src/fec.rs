@@ -64,11 +64,12 @@ fn gf_mul_add_slice(dst: &mut [u8], src: &[u8], coeff: u8) {
         return;
     }
     let row = &gf().mul[coeff as usize];
-    for (d, &s) in dst.iter_mut().zip(src.iter()) {
-        *d ^= row[s as usize];
-    }
+    crate::vector::apply(dst, src, row);
 }
-
+#[cfg(test)]
+pub(crate) fn test_table(c: u8) -> &'static [u8; 256] {
+    &gf().mul[c as usize]
+}
 fn cauchy_row(parity_row_idx: usize, k: usize) -> Vec<u8> {
     let x_i = (k + parity_row_idx) as u8;
     (0..k).map(|y_j| gf_inv(x_i ^ (y_j as u8))).collect()
@@ -142,34 +143,35 @@ impl ReedSolomonCodec {
         if (0..k).all(|i| received_shards.contains_key(&i)) {
             return Some((0..k).map(|i| received_shards[&i].clone()).collect());
         }
-        let selected: Vec<usize> = received_shards.keys().copied().take(k).collect();
-        let shard_len = selected
-            .iter()
-            .map(|i| received_shards[i].len())
-            .max()
-            .unwrap_or(0);
-        let mut rows = Vec::with_capacity(k);
-        for &idx in &selected {
-            if idx < k {
-                let mut row = vec![0u8; k];
-                row[idx] = 1;
-                rows.push(row);
-            } else {
-                rows.push(cauchy_row(idx - k, k));
-            }
+        // Subtract the known sources, then solve only for erasures.
+        if k > 256 || received_shards.keys().any(|&i| i >= 256) {
+            return None;
         }
-        let inv = invert_matrix(&rows).ok()?;
-        let mut recovered = Vec::with_capacity(k);
-        for r in 0..k {
-            let mut acc = vec![0u8; shard_len];
-            for c in 0..k {
-                let coeff = inv[r][c];
-                if coeff != 0 {
-                    let v = &received_shards[&selected[c]];
-                    gf_mul_add_slice(&mut acc[..v.len()], v, coeff);
-                }
+        let missing: Vec<_> = (0..k)
+            .filter(|i| !received_shards.contains_key(i))
+            .collect();
+        let width = received_shards.values().map(Vec::len).max()?;
+        let mut rows = Vec::new();
+        let mut residuals = Vec::new();
+        for (&idx, parity) in received_shards.range(k..).take(missing.len()) {
+            let row = cauchy_row(idx - k, k);
+            let mut residual = parity.clone();
+            residual.resize(width, 0);
+            for (&j, known) in received_shards.range(..k) {
+                gf_mul_add_slice(&mut residual, known, row[j]);
             }
-            recovered.push(acc);
+            rows.push(missing.iter().map(|&m| row[m]).collect());
+            residuals.push(residual);
+        }
+        let inverse = invert_matrix(&rows).ok()?;
+        let mut recovered: Vec<_> = (0..k)
+            .map(|i| received_shards.get(&i).cloned().unwrap_or_default())
+            .collect();
+        for (&idx, coeffs) in missing.iter().zip(inverse) {
+            recovered[idx].resize(width, 0);
+            for (c, data) in coeffs.into_iter().zip(&residuals) {
+                gf_mul_add_slice(&mut recovered[idx], data, c);
+            }
         }
         Some(recovered)
     }

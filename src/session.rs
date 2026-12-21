@@ -86,6 +86,7 @@ struct BindingState {
 }
 
 pub struct KazeSession {
+    pub(crate) stripes: crate::stripe::Stripes,
     pub is_client: bool,
     pub cfg: KazeConfig,
     pub session_id: u64,
@@ -182,6 +183,7 @@ impl KazeSession {
         }
         if !cfg.fec.enabled {
             local_caps &= !cap::FEC_RS;
+            local_caps &= !cap::STRIPE;
         }
         if !cfg.fec.harq_enabled {
             local_caps &= !cap::HARQ;
@@ -227,6 +229,7 @@ impl KazeSession {
         let datagram_bearer = DatagramBearer::new(cfg.reorder.clone());
 
         Self {
+            stripes: Default::default(),
             is_client,
             cfg,
             session_id: sid,
@@ -365,6 +368,9 @@ impl KazeSession {
         let mp = (self.negotiated_caps & cap::MULTIPATH) != 0;
         for path in self.path_mgr.paths.values_mut() {
             path.active = path.path_id == pid || (path.carrier_type == kind && mp);
+            if mp && self.negotiated_caps & cap::TRIAL != 0 {
+                path.trial.stale = path.path_id != pid;
+            }
         }
         if let Ok(b) = MtuBudget::compute(
             &kind,
@@ -1011,6 +1017,7 @@ impl KazeSession {
             body.extend_from_slice(&bh.pack());
             body.extend_from_slice(chunk);
             self.send_encrypted(MsgType::DataStream, &body, &pid, now, "payload", true);
+            self.stripe_send(stream_id, seq, chunk, &pid, now);
         }
         true
     }
@@ -1197,11 +1204,14 @@ impl KazeSession {
                     }
                 }
             }
+            MsgType::Trial | MsgType::TrialAck => self.trial_frame(h.msg_type, &pt, pid, now)?,
+            MsgType::StreamRepair => self.repair(&pt, pid, now)?,
             MsgType::DataStream => {
                 if (self.negotiated_caps & cap::STREAM) == 0 {
                     return Err("STREAM not negotiated");
                 }
                 self.handle_stream_data(&pt, pid, now)?;
+                self.stripe_data(&pt, pid, now)?;
             }
             MsgType::StreamAck => {
                 if (self.negotiated_caps & cap::STREAM) == 0 {
@@ -1574,7 +1584,12 @@ impl KazeSession {
         }
     }
 
-    fn handle_stream_data(&mut self, pt: &[u8], pid: &str, now: f64) -> Result<(), &'static str> {
+    pub(crate) fn handle_stream_data(
+        &mut self,
+        pt: &[u8],
+        pid: &str,
+        now: f64,
+    ) -> Result<(), &'static str> {
         let bh = BearerHeader::unpack(pt)?;
         if bh.frag_total != 1 || bh.pad_len != 0 {
             return Err("invalid stream bearer header");
@@ -1600,6 +1615,12 @@ impl KazeSession {
                 buf.extend(c);
             }
         }
+        let return_path = self.path_mgr.best_path().map(|p| p.path_id.clone());
+        let pid = if self.negotiated_caps & cap::TRIAL != 0 {
+            return_path.as_deref().unwrap_or(pid)
+        } else {
+            pid
+        };
         let mut ack_body = Vec::with_capacity(9 + 4 * sacks.len());
         ack_body.extend_from_slice(&bh.channel_id.to_be_bytes());
         ack_body.extend_from_slice(&cum_ack.to_be_bytes());
@@ -1796,6 +1817,8 @@ impl KazeSession {
 
         // Flush telemetry & paired size probes
         self.feedback_tick(now);
+        self.stripe_tick(now);
+        self.trial_tick(now);
 
         // Keepalive
         if now - self.last_ping >= self.cfg.keepalive_s {

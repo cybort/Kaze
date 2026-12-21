@@ -21,6 +21,9 @@ pub enum MsgType {
     HarqRepair = 0x14,
     StreamAck = 0x15,
     DatagramTelemetry = 0x16,
+    StreamRepair = 0x17,
+    Trial = 0x18,
+    TrialAck = 0x19,
     MigrateInit = 0x20,
     MigrateAck = 0x21,
     SizeProbe = 0x30,
@@ -45,6 +48,9 @@ impl TryFrom<u8> for MsgType {
             0x14 => Ok(Self::HarqRepair),
             0x15 => Ok(Self::StreamAck),
             0x16 => Ok(Self::DatagramTelemetry),
+            0x17 => Ok(Self::StreamRepair),
+            0x18 => Ok(Self::Trial),
+            0x19 => Ok(Self::TrialAck),
             0x20 => Ok(Self::MigrateInit),
             0x21 => Ok(Self::MigrateAck),
             0x30 => Ok(Self::SizeProbe),
@@ -64,12 +70,15 @@ pub mod cap {
     pub const MIGRATION: u32 = 1 << 5;
     pub const CAREFUL_RESUME: u32 = 1 << 6;
     pub const MULTIPATH: u32 = 1 << 7;
+    pub const STRIPE: u32 = 1 << 8;
+    pub const TRIAL: u32 = 1 << 9;
+    pub const ALL: u32 = ALL_V1 | STRIPE | TRIAL;
     pub const ALL_V1: u32 =
         DATAGRAM | STREAM | FEC_RS | HARQ | SIZE_PROBE | MIGRATION | CAREFUL_RESUME | MULTIPATH;
 
     #[inline]
     pub fn negotiate(local: u32, remote: u32) -> u32 {
-        local & remote & ALL_V1
+        local & remote & ALL
     }
 }
 

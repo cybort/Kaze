@@ -19,6 +19,7 @@ impl Default for ReorderConfig {
 
 #[derive(Debug, Clone)]
 pub struct FecHarqConfig {
+    pub stripe_size: usize,
     pub enabled: bool,
     pub harq_enabled: bool,
     pub tiers: Vec<(usize, usize)>,
@@ -39,6 +40,7 @@ impl Default for FecHarqConfig {
         Self {
             enabled: true,
             harq_enabled: true,
+            stripe_size: 128,
             tiers: vec![(10, 0), (10, 2), (10, 4), (8, 5), (6, 6)],
             initial_tier: 0,
             eval_interval_s: 2.0,

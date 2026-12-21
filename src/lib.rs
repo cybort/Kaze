@@ -15,3 +15,6 @@ pub mod wire;
 pub use config::KazeConfig;
 pub use session::KazeSession;
 pub use wire::cap;
+mod stripe;
+mod trial;
+pub mod vector;

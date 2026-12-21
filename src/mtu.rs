@@ -7,6 +7,7 @@ use rand::{rngs::StdRng, Rng, SeedableRng};
 pub fn carrier_overhead_bytes(carrier_type: &str) -> Result<usize, String> {
     match carrier_type {
         "udp" => Ok(8),
+        "quic" => Ok(56),
         "faketcp" => Ok(20),
         "tcp_tls" => Ok(49),
         other => Err(format!("unknown carrier_type: {other}")),

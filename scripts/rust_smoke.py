@@ -25,8 +25,8 @@ class Mirror(socketserver.BaseRequestHandler):
 
 
 @contextlib.contextmanager
-def process(cmd):
-    p = subprocess.Popen(cmd)
+def process(cmd, env=None):
+    p = subprocess.Popen(cmd, env=env)
     try:
         yield p
         if p.poll() is not None:
@@ -93,16 +93,36 @@ def relay(server, client, socks=False, deny=False):
     print("relay OK", server, client, socks, flush=True)
 
 
-def bench(tls=False):
+def bench(mode="udp"):
     addr = endpoint()
     srv = [exe, "server", "--bind", addr]
     cli = [exe, "client", "--server", addr, "--bench", "--seconds", "2", "--mbps", "3"]
-    if tls:
-        srv += ["--transport", "tls", "--cert", sys.argv[2], "--key", sys.argv[3]]
-        cli += ["--transport", "tls", "--ca", sys.argv[4], "--server-name", "localhost"]
-    with process(srv):
+    if mode in ("tls", "quic"):
+        srv += ["--transport", mode, "--cert", sys.argv[2], "--key", sys.argv[3]]
+        cli += ["--transport", mode, "--ca", sys.argv[4], "--server-name", "localhost"]
+    with contextlib.ExitStack() as stack:
+        if mode == "range":
+            port=int(addr.split(":")[1])
+            assert port < 65535
+            srv[3]=f"127.0.0.1:{port}-{port+1}"
+            cli[3]=f"127.0.0.1:{port-1}-{port+1}"
+        if mode == "middle":
+            front=endpoint()
+            env = os.environ.copy()
+            del env["KAZE_PSK"]
+            stack.enter_context(process([exe, "middle", "--bind", front, "--upstream", addr,
+                                         "--from", "127.0.0.1"], env=env))
+            cli[3]=front
+        stack.enter_context(process(srv))
         time.sleep(0.5)
-        result = json.loads(subprocess.check_output(cli, timeout=25))
+        out = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+        print(out.stderr.decode(), file=sys.stderr)
+        out.check_returncode()
+        if mode == "tls":
+            assert b"X25519MLKEM768" in out.stderr
+        result = json.loads(out.stdout)
+        if mode == "quic":
+            assert result["carrier"] == "quic"
         print(result, flush=True)
         assert result["received"] > 0 and result["loss_pct"] < 5
 
@@ -116,5 +136,8 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Mirror) as service:
     relay(False, True)
     relay(True, False)
     bench()
+    bench("range")
+    bench("middle")
     if len(sys.argv) == 5:
-        bench(True)
+        bench("tls")
+        bench("quic")

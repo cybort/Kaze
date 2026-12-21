@@ -154,6 +154,8 @@ impl RateController {
 // ---------------------------------------------------------------------------
 #[derive(Debug, Clone)]
 pub struct PathState {
+    pub probe_loss: f64,
+    pub trial: crate::trial::Trial,
     pub path_id: String,
     pub carrier_type: String,
     pub srtt_ms: f64,
@@ -176,6 +178,8 @@ impl PathState {
         Self {
             path_id,
             carrier_type,
+            probe_loss: 0.0,
+            trial: Default::default(),
             srtt_ms: 50.0,
             min_rtt_ms: 50.0,
             rtt_initialized: false,
@@ -231,7 +235,10 @@ impl PathState {
     }
 
     pub fn score(&self) -> f64 {
-        self.srtt_ms * (1.0 + 4.0 * self.loss_rate + 0.3 * self.avg_burst_len())
+        if self.trial.stale {
+            return 1e12;
+        }
+        self.loss_rate.max(self.probe_loss) * 1e6 + self.srtt_ms + 0.3 * self.avg_burst_len()
     }
 }
 

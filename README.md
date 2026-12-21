@@ -3,7 +3,7 @@
 [![CI](https://github.com/cybort/Kaze/actions/workflows/ci.yml/badge.svg)](https://github.com/cybort/Kaze/actions/workflows/ci.yml)
 [二进制下载](https://github.com/cybort/Kaze/releases/latest) · [Python 参考实现](PYTHON.md) · [MIT](LICENSE)
 
-Kaze 是实验性的弱网隧道。Rust CLI 提供固定 TCP 转发、SOCKS5 CONNECT、Linux TUN 和数据报回显压测。UDP 支持多源端口，TLS 1.3 可独立运行或作为备用载体。两个实现共用 v2 协议，CI 验证 Rust 与 Python 双向固定目标 TCP 转发。其他组合需要按实际场景验证。
+Kaze 是实验性的弱网隧道。Rust CLI 提供固定 TCP 转发、SOCKS5 CONNECT、Linux TUN 和数据报回显压测。UDP 支持端口段和独立双向选路，QUIC 支持加密数据报，TLS 1.3 可独立运行或作为备用载体。两个实现共用 v2 协议，CI 验证 Rust 与 Python 双向固定目标 TCP 转发。其他组合需要按实际场景验证。
 
 ## 安装与验证
 
@@ -37,7 +37,7 @@ cargo build --locked --release
 ./kaze client --server 127.0.0.1:9000 --listen 127.0.0.1:8080 --paths 2
 ```
 
-Rust 的多条 UDP 路径使用不同的客户端源端口和同一服务端端口。与 Python 互操作时建议两端指定单路径，Python 端使用 `--paths 1`。有序流使用窗口、SACK、停滞重传与路径固定。单会话最多 1024 个流 ID，长时间服务需考虑会话重建。
+单端口模式下，Rust 的多条 UDP 路径使用不同的客户端源端口。与 Python 互操作时建议两端指定单路径，Python 端使用 `--paths 1`。有序流使用窗口、SACK、停滞重传与路径固定。单会话最多 1024 个流 ID，长时间服务需考虑会话重建。
 
 ### SOCKS5
 
@@ -48,16 +48,40 @@ Rust 的多条 UDP 路径使用不同的客户端源端口和同一服务端端�
 
 服务端默认拒绝动态拨号。开启 --allow-dial 后，持有 PSK 的客户端能请求服务端连接目标地址。请限制出口网络和可访问的内网服务。SOCKS5 仅支持无认证 CONNECT，请保持本地监听。没有 UDP ASSOCIATE、BIND 或用户密码认证。
 
-### TLS 与外部 FakeTCP
+### 条带纠错和多端口
+
+以下扩展需要两端使用含此更新的 Rust 构建。v2.0.0 与 Python 对端通过能力协商沿用原来的流传输。
+
+```bash
+./kaze server --bind 127.0.0.1:9000-9003 --target 127.0.0.1:8000
+./kaze client --server 127.0.0.1:9000-9003 --listen 127.0.0.1:8080
+```
+
+UDP 支持 1–16 个连续端口，路径数取端口数与 `--paths` 的较大值。握手按端口重试。建立会话后，每端每 250 ms 分别测量各路径的发送成功率。反馈可以走另一条路径。优先使用丢包少的路径，结合往返时间与切换阈值减少抖动。无反馈超过 1.5 秒或四倍平滑 RTT 中的较大值时降低优先级，保留探测以便恢复。
+
+`KAZE_STRIPE_SIZE` 可设为 64–256，默认 128。数据立即发送，条带填满、切换路径或空闲 12 ms 后的下一次调度发送修复包。超过 128 包时按奇偶序号分两组。每组按测得丢包率 p 计算 ceil(k × p / (1 − p))，限 1–64 包，受发送预算约束。接收端在每组独立恢复，冗余不足时保留 SACK 重传。TCP/TLS 不附加流修复包。启动日志显示 RS 运算内核，依次检测 x86-64 AVX-512BW、AVX2 或 ARM64 NEON，其余使用标量实现。
+
+### 固定目标 UDP 中继
+
+```bash
+./kaze middle --bind 127.0.0.1:9100 --upstream 127.0.0.1:9000 --from 127.0.0.1
+./kaze client --server 127.0.0.1:9100 --listen 127.0.0.1:8080
+```
+
+在 9000 端口运行前述单端口服务端。只在客户端和服务端配置 PSK。中继按来源地址和端口维护最多 64 个映射，客户端静默 60 秒后回收。中继能看到地址、时间、包长和公开帧头，无法解密会话载荷。来源 IP 筛选不能认证发送者，请另外限制网络访问。该模式用于 Kaze，两端及中继均未验证与 tsubasa 的协议互通。
+
+### QUIC、TLS 与外部 FakeTCP
 
 ```bash
 ./kaze server --bind 127.0.0.1:9000 --transport auto --cert server.pem --key server.key --target 127.0.0.1:8000
 ./kaze client --server 127.0.0.1:9000 --transport auto --ca ca.pem --server-name localhost --listen 127.0.0.1:8080
 ```
 
---transport udp 为默认值。tls 只接收 TLS 流量。auto 要求启动时能建立经过证书验证的 TLS 连接，默认复用 UDP 端口号，可通过 --tls-bind 和 --tls-server 分开指定。--server-name 必须匹配证书 SAN。TLS 内仍有 PSK 认证和会话加密。
+--transport udp 为默认值。tls 只接收 TLS 流量。auto 要求启动时能建立经过证书验证的 TLS 连接，默认复用 UDP 的首个端口号，可通过 --tls-bind 和 --tls-server 分开指定。--server-name 必须匹配证书 SAN。TLS 内仍有 PSK 认证和会话加密。
 
-UDP 和 auto 支持原有的 FakeTCP 外部后端。两端各自设置 KAZE_LOCAL_PORT 与 KAZE_BACKEND_PORT 为两个不同的本机 UDP 端口，外部程序在后者接收并从该端口回传完整 Kaze 帧。两端的外部程序负责实际链路和权限。仅 UDP 和 FakeTCP 注册时可双向切换，追加 TLS 后按 UDP → FakeTCP → TLS → UDP 轮转。迁移时重新换钥，旧路径排空 200 ms。没有内置 raw socket、Npcap 或 WinDivert 驱动。CI 覆盖载体切换状态机，未验证第三方后端的实际网络表现。
+将上面两条命令的 `--transport auto` 同时改为 `--transport quic` 即可使用单端口 QUIC。优先使用 QUIC DATAGRAM，超过当前数据报上限的帧走独立单向流。TLS 和 QUIC 使用 rustls，ALPN 为 kaze/2，优先协商 X25519MLKEM768。无重试时外层 TLS 1.3 可以在一个往返内完成密钥协商，内层 Kaze 仍需独立四步握手。纯 UDP 沿用原有密钥交换。未实现浏览器指纹仿真、站点转发或系统 TCP 指纹仿真。
+
+UDP 和 auto 支持原有的 FakeTCP 外部后端。两个环境变量也接受长度相等且互不重叠的连续端口段，例如 `KAZE_LOCAL_PORT=7100-7103` 与 `KAZE_BACKEND_PORT=7200-7203`，按位置配对。Windows 也需单独部署外部后端。两端各自设置 KAZE_LOCAL_PORT 与 KAZE_BACKEND_PORT 为两个不同的本机 UDP 端口，外部程序在后者接收并从该端口回传完整 Kaze 帧。两端的外部程序负责实际链路和权限。仅 UDP 和 FakeTCP 注册时可双向切换，追加 TLS 后按 UDP → FakeTCP → TLS → UDP 轮转。迁移时重新换钥，旧路径排空 200 ms。没有内置 raw socket、Npcap 或 WinDivert 驱动。CI 覆盖载体切换状态机，未验证第三方后端的实际网络表现。
 
 ### Linux TUN
 

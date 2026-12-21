@@ -16,16 +16,12 @@ fn test_psk() -> Vec<u8> {
 }
 
 fn make_pair() -> (KazeSession, KazeSession) {
+    make_pair_caps(cap::ALL_V1)
+}
+fn make_pair_caps(caps: u32) -> (KazeSession, KazeSession) {
     let cfg = KazeConfig::new(test_psk()).unwrap();
-    let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL_V1, false, None);
-    let mut server = KazeSession::new(
-        false,
-        cfg,
-        Some(client.session_id),
-        cap::ALL_V1,
-        false,
-        None,
-    );
+    let mut client = KazeSession::new(true, cfg.clone(), None, caps, false, None);
+    let mut server = KazeSession::new(false, cfg, Some(client.session_id), caps, false, None);
     client.attach_carrier("udp-0".into(), "udp".into());
     server.attach_carrier("udp-0".into(), "udp".into());
 
@@ -341,5 +337,89 @@ fn sidecar_round_trip() {
         }
         assert_eq!(b.carrier_mgr.active_carrier, kind);
         assert_eq!(a.epoch, b.epoch);
+    }
+}
+
+#[test]
+fn stripes_recover_before_retransmission() {
+    for n in [64, 128, 256] {
+        let (mut c, mut s) = make_pair_caps(cap::ALL);
+        c.cfg.fec.stripe_size = n;
+        c.path_mgr.paths.get_mut("udp-0").unwrap().loss_rate = 0.08;
+        let mut expected = Vec::new();
+        for i in 0..n {
+            let chunk = vec![i as u8; 32 + i % 45];
+            expected.extend_from_slice(&chunk);
+            assert!(c.send_stream(1, &chunk, 11.0), "send {i}");
+        }
+        assert!(c.outbox.len() > n + 2);
+        for (pid, pkt) in c.outbox.drain(..).skip(3).rev() {
+            assert!(s.on_packet(&pkt, &pid, 11.02));
+        }
+        assert_eq!(
+            s.delivered_stream_data[&1]
+                .iter()
+                .copied()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(c.metrics.stream_retransmits, 0);
+    }
+}
+
+#[test]
+fn opposite_direction_outages() {
+    let (mut c, mut s) = make_pair_caps(cap::ALL);
+    for x in [&mut c, &mut s] {
+        x.attach_carrier("udp-1".into(), "udp".into());
+    }
+    for i in 0..18 {
+        let now = 11. + 0.26 * i as f64;
+        c.tick_ms(now);
+        s.tick_ms(now);
+        for (pid, pkt) in c.outbox.drain(..) {
+            if i < 4 || pid == "udp-1" {
+                s.on_packet(&pkt, &pid, now + 0.01);
+            }
+        }
+        for (pid, pkt) in s.outbox.drain(..) {
+            if i < 4 || pid == "udp-0" {
+                c.on_packet(&pkt, &pid, now + 0.02);
+            }
+        }
+    }
+    assert_eq!(c.path_mgr.best_path().unwrap().path_id, "udp-1");
+    assert_eq!(s.path_mgr.best_path().unwrap().path_id, "udp-0");
+}
+
+#[test]
+fn short_stripe_flush_and_insufficient_parity() {
+    for drops in [1, 2] {
+        let (mut c, mut s) = make_pair_caps(cap::ALL);
+        for i in 0..4 {
+            assert!(c.send_stream(1, &[i], 11.0));
+        }
+        assert_eq!(c.outbox.len(), 4);
+        c.tick_ms(11.02);
+        for (pid, pkt) in c.outbox.drain(..).skip(drops) {
+            s.on_packet(&pkt, &pid, 11.03);
+        }
+        let got = s
+            .delivered_stream_data
+            .get(&1)
+            .map(|d| d.len())
+            .unwrap_or(0);
+        assert_eq!(got, if drops == 1 { 4 } else { 0 });
+        if drops == 2 {
+            for (pid, pkt) in s.outbox.drain(..) {
+                c.on_packet(&pkt, &pid, 11.04);
+            }
+            c.tick_ms(12.5);
+            for (pid, pkt) in c.outbox.drain(..) {
+                s.on_packet(&pkt, &pid, 12.51);
+            }
+            assert_eq!(s.delivered_stream_data[&1].len(), 4);
+            assert!(c.metrics.stream_retransmits > 0);
+        }
     }
 }
