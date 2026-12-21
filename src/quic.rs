@@ -1,6 +1,7 @@
-//! Chrome 158 QUIC Initial camouflage plus a 1-RTT authenticated datagram path.
+//! Browser-shaped QUIC Initial camouflage plus a 1-RTT authenticated datagram path.
 use crate::chrome::{self, HelloKeys};
 use crate::crypto::hmac_sha256;
+use crate::profile::{ChromeProfile, HandshakeProfile};
 use crate::wire::SessionHeader;
 use aws_lc_rs::aead::{quic, Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use hkdf::Hkdf;
@@ -67,6 +68,26 @@ fn encode_varint(v: u64) -> Vec<u8> {
 }
 
 pub fn protect_initial(dcid: &[u8], hello: &[u8], client: bool) -> Vec<u8> {
+    protect_initial_with_params(
+        dcid,
+        &[],
+        hello,
+        client,
+        1,
+        1,
+        if client { 1250 } else { 1200 },
+    )
+}
+
+pub fn protect_initial_with_params(
+    dcid: &[u8],
+    scid: &[u8],
+    hello: &[u8],
+    client: bool,
+    version: u32,
+    pn: u64,
+    target_len: usize,
+) -> Vec<u8> {
     let secret = initial_secret(dcid, client);
     let (key, iv, hp) = packet_keys(&secret);
     let mut payload = Vec::new();
@@ -74,17 +95,17 @@ pub fn protect_initial(dcid: &[u8], hello: &[u8], client: bool) -> Vec<u8> {
     payload.extend(encode_varint(0));
     payload.extend(encode_varint(hello.len() as u64));
     payload.extend_from_slice(hello);
-    let target = if client { 1250 } else { 1200 };
-    while 1 + 4 + 1 + dcid.len() + 1 + 1 + 2 + 1 + payload.len() + 16 < target {
+    let target = target_len.max(1200);
+    while 1 + 4 + 1 + dcid.len() + 1 + scid.len() + 1 + 2 + 1 + payload.len() + 16 < target {
         payload.push(0);
     }
-    let pn = 1u64;
     let mut header = Vec::new();
     header.push(0xc0);
-    header.extend_from_slice(&1u32.to_be_bytes());
+    header.extend_from_slice(&version.to_be_bytes());
     header.push(dcid.len() as u8);
     header.extend_from_slice(dcid);
-    header.push(0);
+    header.push(scid.len() as u8);
+    header.extend_from_slice(scid);
     header.push(0);
     let len = 1 + payload.len() + 16;
     header.extend(encode_varint(len as u64));
@@ -226,18 +247,67 @@ fn seal_app(psk: &[u8], dcid: &[u8], pn: u64, payload: &[u8]) -> Vec<u8> {
     header
 }
 
+#[cfg(test)]
 fn open_app(psk: &[u8], packet: &[u8]) -> Option<Vec<u8>> {
-    if packet.len() < 1 + 8 + 8 + 16 || packet[0] & 0x80 != 0 {
+    open_app_with_dcid_len(psk, packet, 8)
+}
+
+fn open_app_with_dcid_len(psk: &[u8], packet: &[u8], dcid_len: usize) -> Option<Vec<u8>> {
+    let hdr_len = 1usize.checked_add(dcid_len)?.checked_add(8)?;
+    if dcid_len == 0 || dcid_len > 20 || packet.len() < hdr_len + 16 || packet[0] & 0x80 != 0 {
         return None;
     }
-    let dcid = &packet[1..9];
-    let pn = u64::from_be_bytes(packet[9..17].try_into().ok()?);
+    let dcid = &packet[1..1 + dcid_len];
+    let pn = u64::from_be_bytes(packet[1 + dcid_len..hdr_len].try_into().ok()?);
     let (key, iv) = app_keys(psk, dcid);
-    let header = packet[..17].to_vec();
-    let mut body = packet[17..].to_vec();
+    let header = packet[..hdr_len].to_vec();
+    let mut body = packet[hdr_len..].to_vec();
     key.open_in_place(nonce(&iv, pn), Aad::from(header), &mut body)
         .ok()
         .map(|p| p.to_vec())
+}
+
+fn open_app_recovering_dcid_len(
+    psk: &[u8],
+    packet: &[u8],
+    preferred: Option<usize>,
+) -> Option<(usize, Vec<u8>)> {
+    let mut tried = [false; 21];
+    let mut try_len = |len: usize| -> Option<(usize, Vec<u8>)> {
+        if !(1..=20).contains(&len) || tried[len] {
+            return None;
+        }
+        tried[len] = true;
+        open_app_with_dcid_len(psk, packet, len).map(|frame| (len, frame))
+    };
+    if let Some(len) = preferred {
+        if let Some(found) = try_len(len) {
+            return Some(found);
+        }
+    }
+    for len in [8usize, 16, 12] {
+        if let Some(found) = try_len(len) {
+            return Some(found);
+        }
+    }
+    for len in 8..=20 {
+        if let Some(found) = try_len(len) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn remember_dcid_len(
+    dcid_lens: &mut std::collections::HashMap<SocketAddr, usize>,
+    peer: SocketAddr,
+    dcid_len: usize,
+) {
+    const MAX_DCID_LEN_ENTRIES: usize = 4096;
+    if dcid_lens.len() >= MAX_DCID_LEN_ENTRIES && !dcid_lens.contains_key(&peer) {
+        return;
+    }
+    dcid_lens.insert(peer, dcid_len);
 }
 
 pub fn serve(
@@ -261,6 +331,8 @@ pub fn serve(
             let writers: Arc<
                 tokio::sync::Mutex<std::collections::HashMap<(SocketAddr, Vec<u8>), Output>>,
             > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+            let mut dcid_lens: std::collections::HashMap<SocketAddr, usize> =
+                std::collections::HashMap::new();
             loop {
                 let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
                     continue;
@@ -270,6 +342,7 @@ pub fn serve(
                     if let Ok((dcid, crypto)) = open_initial(pkt, true) {
                         if let Ok(hello) = chrome::parse_handshake_hello(&crypto, true) {
                             if chrome::looks_like_kaze(&psk, &hello) {
+                                remember_dcid_len(&mut dcid_lens, peer, dcid.len());
                                 let reply = protect_initial(&dcid, &hello.raw, false);
                                 let _ = sock.send_to(&reply, peer).await;
                                 if let Some(id) = identity.as_ref() {
@@ -285,9 +358,12 @@ pub fn serve(
                     }
                     continue;
                 }
-                if let Some(frame) = open_app(&psk, pkt) {
+                let preferred = dcid_lens.get(&peer).copied();
+                if let Some((dcid_len, frame)) = open_app_recovering_dcid_len(&psk, pkt, preferred)
+                {
+                    remember_dcid_len(&mut dcid_lens, peer, dcid_len);
                     if let Ok(h) = SessionHeader::unpack(&frame) {
-                        let dcid = pkt.get(1..9).unwrap_or(&[]).to_vec();
+                        let dcid = pkt.get(1..1 + dcid_len).unwrap_or(&[]).to_vec();
                         let key = (peer, dcid.clone());
                         let mut map = writers.lock().await;
                         let out_tx = if let Some(existing) = map.get(&key) {
@@ -369,7 +445,7 @@ fn verify_cert_proof(
     ca: Option<&std::path::Path>,
     name: &str,
 ) -> Result<(), String> {
-    let body = open_app(psk, packet).ok_or("bad quic cert proof")?;
+    let body = open_app_with_dcid_len(psk, packet, dcid.len()).ok_or("bad quic cert proof")?;
     if body.len() < 2 {
         return Err("short quic cert proof".into());
     }
@@ -407,6 +483,20 @@ pub async fn client(
     ca: Option<std::path::PathBuf>,
     tx: Output,
 ) -> Result<Output, String> {
+    client_with_profile(server, name, psk, ca, Arc::new(ChromeProfile), tx).await
+}
+
+pub async fn client_with_profile(
+    server: &str,
+    name: &str,
+    psk: Vec<u8>,
+    ca: Option<std::path::PathBuf>,
+    profile: Arc<dyn HandshakeProfile>,
+    tx: Output,
+) -> Result<Output, String> {
+    let qspec = profile.quic_spec();
+    let dcid_len = qspec.dcid_len.clamp(8, 20);
+    let scid_len = qspec.scid_len.min(20);
     let remotes = crate::ports::resolve(server).await?;
     let mut last = "QUIC connect failed".to_string();
     let mut chosen = None;
@@ -423,10 +513,22 @@ pub async fn client(
             continue;
         }
         let keys = HelloKeys::generate()?;
-        let hello = chrome::build_quic_hello(&psk, name, &keys);
-        let mut dcid = [0u8; 8];
+        let mut dcid = vec![0u8; dcid_len];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut dcid);
-        let initial = protect_initial(&dcid, &hello.raw, true);
+        let mut scid = vec![0u8; scid_len];
+        if !scid.is_empty() {
+            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut scid);
+        }
+        let hello = profile.build_quic_hello_with_scid(&psk, name, &keys, &scid);
+        let initial = protect_initial_with_params(
+            &dcid,
+            &scid,
+            &hello.raw,
+            true,
+            qspec.version,
+            qspec.initial_packet_number,
+            qspec.initial_datagram_len,
+        );
         if candidate.send(&initial).await.is_err() {
             continue;
         }
@@ -456,8 +558,12 @@ pub async fn client(
         }
     }
     let (sock, dcid) = chosen.ok_or(last)?;
+    let dcid_len = dcid.len();
     let sock = Arc::new(sock);
-    eprintln!("[kaze] TLS group X25519MLKEM768 1-RTT");
+    eprintln!(
+        "[kaze] TLS group X25519MLKEM768 1-RTT profile={}",
+        profile.name()
+    );
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
     let sock_w = sock.clone();
     let psk_w = psk.clone();
@@ -477,7 +583,7 @@ pub async fn client(
             let Ok(n) = sock.recv(&mut buf).await else {
                 continue;
             };
-            if let Some(frame) = open_app(&psk, &buf[..n]) {
+            if let Some(frame) = open_app_with_dcid_len(&psk, &buf[..n], dcid_len) {
                 if tx.send(frame).await.is_err() {
                     break;
                 }
@@ -536,6 +642,33 @@ mod tests {
         assert_eq!(open_app(&psk, &b).as_deref(), Some(&b"two"[..]));
     }
 
+    #[test]
+    fn safari_short_header_recovers_without_peer_mapping() {
+        let psk = [3u8; 32];
+        let dcid = [9u8; 16];
+        let packet = seal_app(&psk, &dcid, 2, b"safari");
+        assert!(open_app(&psk, &packet).is_none());
+        let (len, frame) = open_app_recovering_dcid_len(&psk, &packet, None).unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(frame, b"safari");
+        let (len, frame) = open_app_recovering_dcid_len(&psk, &packet, Some(8)).unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(frame, b"safari");
+    }
+
+    #[test]
+    fn dcid_len_table_keeps_existing_safari_mapping_at_capacity() {
+        let mut table = std::collections::HashMap::new();
+        let safari_peer: SocketAddr = "127.0.0.1:41000".parse().unwrap();
+        remember_dcid_len(&mut table, safari_peer, 16);
+        for i in 0..4096 {
+            let peer: SocketAddr = format!("127.0.0.1:{}", 20000 + i).parse().unwrap();
+            remember_dcid_len(&mut table, peer, 8);
+        }
+        assert_eq!(table.get(&safari_peer).copied(), Some(16));
+        assert!(table.len() <= 4096);
+    }
+
     #[tokio::test]
     async fn client_tries_next_port_after_timeout() {
         let dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -577,5 +710,386 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("certificate") || err.contains("timed out") || err.contains("QUIC"));
         let _ = server.await;
+    }
+
+    #[test]
+    fn firefox_and_safari_initial_wire_layouts() {
+        use crate::profile::{FirefoxProfile, HandshakeProfile, SafariProfile};
+        let keys = HelloKeys::generate().unwrap();
+        let psk = [9u8; 32];
+
+        // Firefox Neqo: 8B DCID, 8B SCID, PN 0, >= 1337B
+        let ff = FirefoxProfile;
+        let ff_spec = ff.quic_spec();
+        assert_eq!(ff_spec.dcid_len, 8);
+        assert_eq!(ff_spec.scid_len, 8);
+        assert_eq!(ff_spec.initial_packet_number, 0);
+        assert_eq!(ff_spec.initial_datagram_len, 1337);
+        let dcid_ff = [0x11u8; 8];
+        let scid_ff = [0x22u8; 8];
+        let hello_ff = ff.build_quic_hello_with_scid(&psk, "localhost", &keys, &scid_ff);
+        let pkt_ff = protect_initial_with_params(
+            &dcid_ff,
+            &scid_ff,
+            &hello_ff.raw,
+            true,
+            ff_spec.version,
+            ff_spec.initial_packet_number,
+            ff_spec.initial_datagram_len,
+        );
+        assert!(pkt_ff.len() >= 1337);
+        assert_eq!(&pkt_ff[1..5], &[0, 0, 0, 1]);
+        assert_eq!(pkt_ff[5], 8);
+        assert_eq!(pkt_ff[6 + 8], 8);
+        assert_eq!(&pkt_ff[6 + 8 + 1..6 + 8 + 1 + 8], &scid_ff);
+        let (out_dcid, crypto) = open_initial(&pkt_ff, true).unwrap();
+        assert_eq!(out_dcid, dcid_ff);
+        let parsed_ff = chrome::parse_handshake_hello(&crypto, true).unwrap();
+        assert!(chrome::looks_like_kaze(&psk, &parsed_ff));
+        assert_eq!(parsed_ff.alpn, vec![b"h3".to_vec()]);
+
+        // Safari Apple QUIC: 16B DCID, 8B SCID, PN 0, >= 1200B
+        let sf = SafariProfile;
+        let sf_spec = sf.quic_spec();
+        assert_eq!(sf_spec.dcid_len, 16);
+        assert_eq!(sf_spec.scid_len, 8);
+        assert_eq!(sf_spec.initial_packet_number, 0);
+        assert_eq!(sf_spec.initial_datagram_len, 1200);
+        let dcid_sf = [0x33u8; 16];
+        let scid_sf = [0x44u8; 8];
+        let hello_sf = sf.build_quic_hello_with_scid(&psk, "localhost", &keys, &scid_sf);
+        let pkt_sf = protect_initial_with_params(
+            &dcid_sf,
+            &scid_sf,
+            &hello_sf.raw,
+            true,
+            sf_spec.version,
+            sf_spec.initial_packet_number,
+            sf_spec.initial_datagram_len,
+        );
+        assert!(pkt_sf.len() >= 1200);
+        assert_eq!(pkt_sf[5], 16);
+        assert_eq!(pkt_sf[6 + 16], 8);
+        assert_eq!(&pkt_sf[6 + 16 + 1..6 + 16 + 1 + 8], &scid_sf);
+        let (out_dcid, crypto) = open_initial(&pkt_sf, true).unwrap();
+        assert_eq!(out_dcid, dcid_sf);
+        let parsed_sf = chrome::parse_handshake_hello(&crypto, true).unwrap();
+        assert!(chrome::looks_like_kaze(&psk, &parsed_sf));
+        assert_eq!(parsed_sf.alpn, vec![b"h3".to_vec()]);
+    }
+
+    #[tokio::test]
+    async fn all_profiles_and_custom_profile_complete_quic_1rtt_and_fallback() {
+        use crate::profile::{
+            FirefoxProfile, HandshakeProfile, ProfileRegistry, QuicProfileSpec, TlsProfileSpec,
+        };
+        use crate::wire::MsgType;
+
+        struct CustomQuicProfile;
+        impl HandshakeProfile for CustomQuicProfile {
+            fn name(&self) -> &'static str {
+                "custom-quic"
+            }
+            fn description(&self) -> &'static str {
+                "Custom QUIC profile with 12B DCID and 4B SCID"
+            }
+            fn tls_spec(&self) -> TlsProfileSpec {
+                FirefoxProfile.tls_spec()
+            }
+            fn quic_spec(&self) -> QuicProfileSpec {
+                let mut q = FirefoxProfile.quic_spec();
+                q.dcid_len = 12;
+                q.scid_len = 4;
+                q.initial_datagram_len = 1280;
+                q
+            }
+        }
+
+        // Generate test CA + server cert
+        let dir = std::env::temp_dir().join(format!("kaze-quic-profiles-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("openssl")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        std::fs::write(
+            dir.join("ext"),
+            "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n",
+        )
+        .unwrap();
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=TestCA",
+            "-keyout",
+            dir.join("ca.key").to_str().unwrap(),
+            "-out",
+            dir.join("ca.pem").to_str().unwrap(),
+        ]);
+        run(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            dir.join("key.pem").to_str().unwrap(),
+            "-out",
+            dir.join("csr.pem").to_str().unwrap(),
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            dir.join("csr.pem").to_str().unwrap(),
+            "-CA",
+            dir.join("ca.pem").to_str().unwrap(),
+            "-CAkey",
+            dir.join("ca.key").to_str().unwrap(),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            dir.join("ext").to_str().unwrap(),
+            "-out",
+            dir.join("cert.pem").to_str().unwrap(),
+        ]);
+        let identity =
+            crate::tls13::load_server_identity(&dir.join("cert.pem"), &dir.join("key.pem"))
+                .unwrap();
+
+        // Fallback UDP responder
+        let fb_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let fb_addr = fb_sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            if let Ok((n, peer)) = fb_sock.recv_from(&mut buf).await {
+                let _ = fb_sock.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        // Reserve a free port for QUIC server
+        let probe_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind_addr = probe_sock.local_addr().unwrap();
+        drop(probe_sock);
+
+        let psk = vec![7u8; 32];
+        let (srv_tx, mut srv_rx) = mpsc::channel(32);
+        serve(
+            &bind_addr.to_string(),
+            psk.clone(),
+            Some(identity),
+            Some(fb_addr),
+            srv_tx,
+        )
+        .unwrap();
+
+        // Echo server task
+        tokio::spawn(async move {
+            while let Some((_sid, frame, out_tx)) = srv_rx.recv().await {
+                let _ = out_tx.send(frame).await;
+            }
+        });
+
+        let mut reg = ProfileRegistry::with_builtins();
+        reg.register(Arc::new(CustomQuicProfile));
+        for name in ["chrome", "firefox", "safari", "custom-quic"] {
+            let prof = reg.resolve(name).unwrap();
+            let (cli_tx, mut cli_rx) = mpsc::channel(8);
+            let out = client_with_profile(
+                &bind_addr.to_string(),
+                "localhost",
+                psk.clone(),
+                Some(dir.join("ca.pem")),
+                prof,
+                cli_tx,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("QUIC client failed for {name}: {e}"));
+            let hdr = SessionHeader {
+                major: crate::wire::PROTOCOL_MAJOR,
+                msg_type: MsgType::Keepalive,
+                epoch: 1,
+                session_id: 0x1234_5678,
+                pkt_num: 1,
+            };
+            let mut frame = hdr.pack().to_vec();
+            frame.extend_from_slice(name.as_bytes());
+            out.send(frame.clone()).await.unwrap();
+            let echoed = tokio::time::timeout(std::time::Duration::from_secs(2), cli_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(echoed, frame);
+        }
+
+        // Non-Kaze UDP probe should be forwarded to fallback UDP responder
+        let raw_cli = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        raw_cli
+            .send_to(b"non-kaze-udp-probe", bind_addr)
+            .await
+            .unwrap();
+        let mut resp = [0u8; 64];
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            raw_cli.recv_from(&mut resp),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&resp[..n], b"non-kaze-udp-probe");
+    }
+
+    #[tokio::test]
+    async fn safari_quic_survives_peer_port_rebind() {
+        use crate::profile::{HandshakeProfile, SafariProfile};
+        use crate::wire::MsgType;
+
+        let dir = std::env::temp_dir().join(format!("kaze-quic-rebind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("openssl")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        std::fs::write(
+            dir.join("ext"),
+            "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n",
+        )
+        .unwrap();
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=TestCA",
+            "-keyout",
+            dir.join("ca.key").to_str().unwrap(),
+            "-out",
+            dir.join("ca.pem").to_str().unwrap(),
+        ]);
+        run(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            dir.join("key.pem").to_str().unwrap(),
+            "-out",
+            dir.join("csr.pem").to_str().unwrap(),
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            dir.join("csr.pem").to_str().unwrap(),
+            "-CA",
+            dir.join("ca.pem").to_str().unwrap(),
+            "-CAkey",
+            dir.join("ca.key").to_str().unwrap(),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            dir.join("ext").to_str().unwrap(),
+            "-out",
+            dir.join("cert.pem").to_str().unwrap(),
+        ]);
+        let identity =
+            crate::tls13::load_server_identity(&dir.join("cert.pem"), &dir.join("key.pem"))
+                .unwrap();
+
+        let probe_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let bind_addr = probe_sock.local_addr().unwrap();
+        drop(probe_sock);
+
+        let psk = vec![7u8; 32];
+        let (srv_tx, mut srv_rx) = mpsc::channel(32);
+        serve(
+            &bind_addr.to_string(),
+            psk.clone(),
+            Some(identity),
+            None,
+            srv_tx,
+        )
+        .unwrap();
+        tokio::spawn(async move {
+            while let Some((_sid, frame, out_tx)) = srv_rx.recv().await {
+                let _ = out_tx.send(frame).await;
+            }
+        });
+
+        let profile = Arc::new(SafariProfile);
+        let spec = profile.quic_spec();
+        let keys = HelloKeys::generate().unwrap();
+        let mut dcid = vec![0u8; spec.dcid_len];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut dcid);
+        let mut scid = vec![0u8; spec.scid_len];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut scid);
+        let hello = profile.build_quic_hello_with_scid(&psk, "localhost", &keys, &scid);
+        let initial = protect_initial_with_params(
+            &dcid,
+            &scid,
+            &hello.raw,
+            true,
+            spec.version,
+            spec.initial_packet_number,
+            spec.initial_datagram_len,
+        );
+
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        first.send_to(&initial, bind_addr).await.unwrap();
+        let mut buf = [0u8; 4096];
+        let (n, _) =
+            tokio::time::timeout(std::time::Duration::from_secs(2), first.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+        open_initial(&buf[..n], false).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), first.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+
+        let hdr = SessionHeader {
+            major: crate::wire::PROTOCOL_MAJOR,
+            msg_type: MsgType::Keepalive,
+            epoch: 1,
+            session_id: 0x51f1,
+            pkt_num: 1,
+        };
+        let mut frame = hdr.pack().to_vec();
+        frame.extend_from_slice(b"rebind");
+        let sealed = seal_app(&psk, &dcid, 2, &frame);
+
+        let rebound = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        rebound.send_to(&sealed, bind_addr).await.unwrap();
+        let (n, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            rebound.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let echoed = open_app_with_dcid_len(&psk, &buf[..n], dcid.len()).unwrap();
+        assert_eq!(echoed, frame);
     }
 }

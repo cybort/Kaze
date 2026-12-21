@@ -93,7 +93,7 @@ def relay(server, client, socks=False, deny=False):
     print("relay OK", server, client, socks, flush=True)
 
 
-def bench(mode="udp"):
+def bench(mode="udp", profile=None):
     addr = endpoint()
     srv = [exe, "server", "--bind", addr]
     cli = [exe, "client", "--server", addr, "--bench", "--seconds", "2", "--mbps", "3"]
@@ -101,6 +101,8 @@ def bench(mode="udp"):
     if transport in ("tls", "quic"):
         srv += ["--transport", transport, "--cert", sys.argv[2], "--key", sys.argv[3]]
         cli += ["--transport", transport, "--ca", sys.argv[4], "--server-name", "localhost"]
+        if profile:
+            cli += ["--profile", profile]
     with contextlib.ExitStack() as stack:
         if mode in ("range", "tls-range"):
             port=int(addr.split(":")[1])
@@ -128,6 +130,8 @@ def bench(mode="udp"):
         out.check_returncode()
         if mode == "tls":
             assert b"X25519MLKEM768" in out.stderr
+            if profile:
+                assert f"profile={profile.lower()}".encode() in out.stderr
         result = json.loads(out.stdout)
         if mode == "quic":
             assert result["carrier"] == "quic"
@@ -192,7 +196,16 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Mirror) as service:
     bench("middle-range")
     if len(sys.argv) == 5:
         bench("tls")
+        bench("tls", "firefox")
+        bench("tls", "Safari")
         bench("quic")
+        bench("quic", "firefox")
+        bench("quic", "safari")
         bench("tls-range")
+        bad = subprocess.run(
+            [exe, "client", "--server", "127.0.0.1:9", "--transport", "tls", "--ca", sys.argv[4], "--profile", "unknown-browser"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+        )
+        assert bad.returncode != 0 and b"unknown handshake profile" in bad.stderr, bad.stderr
         fallback_probe()
         faketcp_smoke()
