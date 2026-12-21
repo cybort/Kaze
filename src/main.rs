@@ -1,15 +1,7 @@
 //! Kaze v2 Tunnel CLI & Async Runtime (TUN + SOCKS5 + TCP Forward + UDP/TLS1.3).
 
-mod ports;
-mod quic;
-fn first_port(value: &str) -> String {
-    if let Some((host, range)) = value.rsplit_once(':') {
-        if let Some((first, _)) = range.split_once('-') {
-            return format!("{host}:{first}");
-        }
-    }
-    value.to_string()
-}
+use kaze::ports;
+use kaze::quic;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -17,11 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use kaze::tls13;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, Mutex};
-use tokio_rustls::rustls;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use kaze::config::{FecHarqConfig, KazeConfig};
 use kaze::control::PathMemoryStore;
@@ -64,9 +55,12 @@ enum Command {
         /// Optional TLS 1.3 bind address (e.g. 0.0.0.0:9443)
         #[arg(long)]
         tls_bind: Option<String>,
-        /// Transport mode: udp, tls, quic, auto
-        #[arg(long, default_value = "udp",value_parser=["udp","tls","quic","auto"])]
+        /// Transport mode: udp, tls, quic, auto, faketcp
+        #[arg(long, default_value = "udp",value_parser=["udp","tls","quic","auto","faketcp"])]
         transport: String,
+        /// Real website used when a probe is not a Kaze client (host:port)
+        #[arg(long)]
+        fallback: Option<String>,
         /// Pre-shared key (64-char hex = 32 bytes; defaults to KAZE_PSK env var)
         #[arg(long)]
         psk: Option<String>,
@@ -112,8 +106,8 @@ enum Command {
         /// Optional server TLS 1.3 address (host:port); defaults to --server when --transport=tls
         #[arg(long)]
         tls_server: Option<String>,
-        /// Transport mode: udp, tls, quic, auto
-        #[arg(long, default_value = "udp",value_parser=["udp","tls","quic","auto"])]
+        /// Transport mode: udp, tls, quic, auto, faketcp
+        #[arg(long, default_value = "udp",value_parser=["udp","tls","quic","auto","faketcp"])]
         transport: String,
         /// Number of UDP source-port paths (1..16)
         #[arg(long, default_value_t = 2)]
@@ -262,49 +256,8 @@ impl StreamFrameDecoder {
     }
 }
 
-#[allow(deprecated)]
-fn build_tls_acceptor(
-    cert_path: &PathBuf,
-    key_path: &PathBuf,
-) -> Result<rustls::ServerConfig, String> {
-    let cert_file = std::fs::File::open(cert_path).map_err(|e| format!("open cert: {e}"))?;
-    let mut cert_reader = std::io::BufReader::new(cert_file);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("parse cert: {e}"))?;
-
-    let key_file = std::fs::File::open(key_path).map_err(|e| format!("open key: {e}"))?;
-    let mut key_reader = std::io::BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| format!("parse key: {e}"))?
-        .ok_or_else(|| "no private key found in PEM".to_string())?;
-
-    let mut config =
-        rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .map_err(|e| format!("tls server config: {e}"))?;
-    config.alpn_protocols = vec![b"kaze/2".to_vec()];
-    Ok(config)
-}
-
-#[allow(deprecated)]
-fn build_tls_connector(ca_path: Option<&PathBuf>) -> Result<rustls::ClientConfig, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    if let Some(ca) = ca_path {
-        let f = std::fs::File::open(ca).map_err(|e| format!("open ca: {e}"))?;
-        let mut reader = std::io::BufReader::new(f);
-        for cert in rustls_pemfile::certs(&mut reader) {
-            let cert = cert.map_err(|e| format!("parse ca: {e}"))?;
-            roots.add(cert).map_err(|e| format!("add ca: {e}"))?;
-        }
-    }
-    let mut config =
-        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-    config.alpn_protocols = vec![b"kaze/2".to_vec()];
-    Ok(config)
+fn load_identity(cert_path: &PathBuf, key_path: &PathBuf) -> Result<tls13::Identity, String> {
+    tls13::load_server_identity(cert_path, key_path)
 }
 
 async fn spawn_metrics_server(bind: String, metrics_text: Arc<Mutex<String>>) {
@@ -501,6 +454,7 @@ async fn run_server(
     tier: usize,
     cert: Option<PathBuf>,
     key: Option<PathBuf>,
+    fallback: Option<String>,
     metrics_bind: Option<String>,
     score_interval: f64,
     max_mbps: f64,
@@ -511,13 +465,48 @@ async fn run_server(
     let backend = sidecar(&transport, side_tx).await?;
     cfg.carrier.allow_faketcp = !backend.is_empty();
 
-    if transport != "udp" && (cert.is_none() || key.is_none()) {
+    if matches!(transport.as_str(), "tls" | "quic" | "auto") && (cert.is_none() || key.is_none()) {
         return Err("TLS requires --cert and --key".into());
+    }
+    if transport == "faketcp" {
+        cfg.carrier.allow_faketcp = true;
+    }
+    let mut server_fakes: HashMap<String, Arc<kaze::faketcp::FakeTcp>> = HashMap::new();
+    let (fake_tx, mut fake_rx) = mpsc::channel::<(String, SocketAddr, Vec<u8>)>(512);
+    if transport == "faketcp" {
+        let locals = ports::resolve(&bind).await?;
+        for (i, local) in locals.iter().copied().enumerate() {
+            let ft = Arc::new(kaze::faketcp::FakeTcp::bind(local, locals.clone()).await?);
+            let pid = format!("fake-{i}");
+            server_fakes.insert(pid.clone(), ft.clone());
+            let tx = fake_tx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match ft.recv_frame().await {
+                        Ok((peer, pkt)) => {
+                            if tx.send((pid.clone(), peer, pkt)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        eprintln!("[kaze] server fake-TCP listening on {bind}");
     }
     let mut udp = ports::Ports::listen(&bind, matches!(transport.as_str(), "udp" | "auto")).await?;
     if matches!(transport.as_str(), "udp" | "auto") {
         eprintln!("[kaze] server UDP listening on {bind}");
     }
+    let fallback_udp = if let Some(dest) = fallback.as_ref() {
+        tokio::net::lookup_host(dest)
+            .await
+            .ok()
+            .and_then(|mut i| i.next())
+    } else {
+        None
+    };
     let tun = if let Some(name) = tun_name {
         let dev = TunDevice::open(&name, tun_cidr.as_deref(), tun_mtu)
             .map_err(|e| format!("open TUN {name} failed: {e}"))?;
@@ -534,80 +523,83 @@ async fn run_server(
 
     let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<(u64, Vec<u8>, mpsc::Sender<Vec<u8>>)>(256);
     if transport == "quic" {
-        quic::serve(
-            &bind,
-            build_tls_acceptor(cert.as_ref().unwrap(), key.as_ref().unwrap())?,
-            tls_in_tx.clone(),
-        )?;
+        quic::serve(&bind, cfg.psk.clone(), fallback_udp, tls_in_tx.clone())?;
+        eprintln!("[kaze] server QUIC listening on {bind}");
     } else if transport == "tls" || transport == "auto" || tls_bind.is_some() {
         if let (Some(c), Some(k)) = (cert.as_ref(), key.as_ref()) {
-            let acceptor = TlsAcceptor::from(Arc::new(build_tls_acceptor(c, k)?));
-            let tbind = tls_bind.unwrap_or_else(|| first_port(&bind));
-            let listener = TcpListener::bind(&tbind)
-                .await
-                .map_err(|e| format!("TLS bind {tbind} failed: {e}"))?;
+            let identity = Arc::new(load_identity(c, k)?);
+            let tbind = tls_bind.clone().unwrap_or_else(|| bind.clone());
+            let listeners = ports::listen_tcp(&tbind).await?;
             eprintln!("[kaze] server TLS 1.3 listening on {tbind}");
-            tokio::spawn(async move {
-                while let Ok((tcp, peer)) = listener.accept().await {
-                    let acceptor = acceptor.clone();
-                    let tls_in_tx = tls_in_tx.clone();
-                    tokio::spawn(async move {
-                        let tls = match acceptor.accept(tcp).await {
-                            Ok(s) => s,
-                            Err(e) => {
-                                eprintln!("[kaze] TLS accept from {peer} failed: {e}");
+            let psk = cfg.psk.clone();
+            let fallback = fallback.clone();
+            for listener in listeners {
+                let tls_in_tx = tls_in_tx.clone();
+                let identity = identity.clone();
+                let psk = psk.clone();
+                let fallback = fallback.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut tcp, peer)) = listener.accept().await {
+                        let tls_in_tx = tls_in_tx.clone();
+                        let identity = identity.clone();
+                        let psk = psk.clone();
+                        let fallback = fallback.clone();
+                        tokio::spawn(async move {
+                            let probe = match kaze::fallback::read_tcp_probe(&mut tcp).await {
+                                Ok(p) => p,
+                                Err(_) => return,
+                            };
+                            let hello = kaze::chrome::parse_client_hello(&probe).ok();
+                            let ours = hello.as_ref().is_some_and(|h| tls13::peek_is_kaze(&psk, h));
+                            if !ours {
+                                if let Some(dest) = fallback {
+                                    let _ = kaze::fallback::splice_tcp(tcp, &probe, &dest).await;
+                                }
                                 return;
                             }
-                        };
-                        eprintln!(
-                            "[kaze] TLS group {:?}",
-                            tls.get_ref()
-                                .1
-                                .negotiated_key_exchange_group()
-                                .map(|g| g.name())
-                        );
-                        let (mut rd, mut wr) = tokio::io::split(tls);
-                        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
-                        tokio::spawn(async move {
-                            while let Some(pkt) = out_rx.recv().await {
-                                let mut frame = Vec::with_capacity(2 + pkt.len());
-                                frame.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
-                                frame.extend_from_slice(&pkt);
-                                if !matches!(
-                                    tokio::time::timeout(
-                                        Duration::from_secs(15),
-                                        wr.write_all(&frame)
-                                    )
-                                    .await,
-                                    Ok(Ok(()))
-                                ) {
-                                    break;
+                            let hello = hello.unwrap();
+                            let mut tls =
+                                match tls13::server_handshake(tcp, &probe, &hello, &identity).await
+                                {
+                                    Ok(s) => s,
+                                    Err(e) => {
+                                        eprintln!("[kaze] TLS accept from {peer} failed: {e}");
+                                        return;
+                                    }
+                                };
+                            eprintln!("[kaze] TLS group X25519MLKEM768 1-RTT");
+                            let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
+                            let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(256);
+                            tokio::spawn(async move {
+                                loop {
+                                    tokio::select! {
+                                        Some(pkt) = out_rx.recv() => {
+                                            if tls.write_frame(&pkt).await.is_err() { break; }
+                                        }
+                                        incoming = tls.read_frame() => {
+                                            match incoming {
+                                                Ok(pkt) => { if frame_tx.send(pkt).await.is_err() { break; } }
+                                                Err(_) => break,
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            while let Some(pkt) = frame_rx.recv().await {
+                                if let Ok(hdr) = SessionHeader::unpack(&pkt) {
+                                    if tls_in_tx
+                                        .send((hdr.session_id, pkt, out_tx.clone()))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                         });
-                        let mut len_buf = [0u8; 2];
-                        loop {
-                            if rd.read_exact(&mut len_buf).await.is_err() {
-                                break;
-                            }
-                            let len = u16::from_be_bytes(len_buf) as usize;
-                            let mut pkt = vec![0u8; len];
-                            if rd.read_exact(&mut pkt).await.is_err() {
-                                break;
-                            }
-                            if let Ok(hdr) = SessionHeader::unpack(&pkt) {
-                                if tls_in_tx
-                                    .send((hdr.session_id, pkt, out_tx.clone()))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
+                    }
+                });
+            }
         }
     }
 
@@ -641,6 +633,34 @@ async fn run_server(
 
     loop {
         tokio::select! {
+            Some((fake_id, peer, frame))=fake_rx.recv()=>{
+                let pkt=&frame[..];
+                let now=mono_secs(origin);
+                if let Ok(h)=SessionHeader::unpack(pkt){
+                    let sid=h.session_id;
+                    if !sessions.contains_key(&sid) && h.msg_type==MsgType::HandshakeInit {
+                        if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,pkt){continue;}
+                        let (ev_tx, ev_rx)=mpsc::channel(256);
+                        let sess=KazeSession::new(false,cfg.clone(),Some(sid),cap::ALL,true,None);
+                        sessions.insert(sid, ServerSessionState {
+                            session: sess,backend:backend.clone(), pending:None,created:now,
+                            path_addrs: HashMap::new(),
+                            addr_paths: HashMap::new(),
+                            tls_tx: None,
+                            streams: HashMap::new(),
+                            stream_ev_tx: ev_tx,
+                            stream_ev_rx: ev_rx,
+                        });
+                    }
+                    if let Some(st)=sessions.get_mut(&sid){
+                        if !st.session.carriers.contains_key(&fake_id){st.session.attach_carrier(fake_id.clone(),"faketcp".into());}
+                        st.path_addrs.insert(fake_id.clone(), (0, peer));
+                        if st.session.on_packet(pkt,&fake_id,now){
+                            flush_server_session(st,&udp,&server_fakes,tun.as_deref(),target.as_deref(),allow_dial,now).await;
+                        }
+                    }
+                }
+            }
             Some((side_id,frame))=side_rx.recv()=>{
                 let pkt=&frame[..];
                 let now=mono_secs(origin);
@@ -649,7 +669,7 @@ async fn run_server(
                         if !st.session.handshake_complete {continue;}
                         if !st.session.carriers.contains_key(&side_id){st.session.attach_carrier(side_id.clone(),"faketcp".into());}
                         if st.session.on_packet(pkt,&side_id,now){
-                            flush_server_session(st,&udp,tun.as_deref(),target.as_deref(),allow_dial,now).await;
+                            flush_server_session(st,&udp,&server_fakes,tun.as_deref(),target.as_deref(),allow_dial,now).await;
                         }
                     }
                 }
@@ -659,6 +679,14 @@ async fn run_server(
                     let peer=(index,remote);
                     let pkt=raw.as_slice();
                     let now = mono_secs(origin);
+                    if SessionHeader::unpack(pkt).is_err() {
+                        if let Some(dest) = fallback_udp {
+                            if let Some(sock) = udp.sockets.get(index) {
+                                let _ = kaze::fallback::splice_udp(sock, remote, pkt, dest).await;
+                            }
+                        }
+                        continue;
+                    }
                     if let Ok(hdr) = SessionHeader::unpack(pkt) {
                         let sid = hdr.session_id;
                         if !sessions.contains_key(&sid) && hdr.msg_type == MsgType::HandshakeInit {
@@ -704,7 +732,7 @@ async fn run_server(
                                 }
                                 continue;
                             }
-                            flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                            flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
                         }
                     }
                 }
@@ -740,7 +768,7 @@ async fn run_server(
                             st.session.attach_carrier("tls".into(), if transport=="quic"{"quic"}else{"tcp_tls"}.into());
                         }
                         if !st.session.on_packet(&pkt, "tls", now){continue;} st.tls_tx=Some(out_tx);
-                        flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                        flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
                     }
                 }
             }
@@ -749,7 +777,7 @@ async fn run_server(
                 for st in sessions.values_mut() {
                     if st.session.handshake_complete {
                         st.session.send_datagram(&ip_pkt, now, None);
-                        flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                        flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
                     }
                 }
             }
@@ -761,7 +789,7 @@ async fn run_server(
                         st.pending=Some(ev);
                     }
                     st.session.tick_ms(now);
-                    flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
                 }
             }
             _ = tick_sec_int.tick() => {
@@ -769,7 +797,7 @@ async fn run_server(
                 let mut combined_prom = String::new();
                 for st in sessions.values_mut() {
                     st.session.tick_sec(now);
-                    flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
                     combined_prom = st.session.metrics.prometheus_text();
                 }
                 if !combined_prom.is_empty() {
@@ -794,7 +822,7 @@ async fn run_server(
                 let now = mono_secs(origin);
                 for st in sessions.values_mut() {
                     let _ = st.session.tick_10sec(now, false);
-                    flush_server_session(st, &udp, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -809,6 +837,7 @@ async fn run_server(
 async fn flush_server_session(
     st: &mut ServerSessionState,
     udp: &ports::Ports,
+    server_fakes: &HashMap<String, Arc<kaze::faketcp::FakeTcp>>,
     tun: Option<&TunDevice>,
     fixed_target: Option<&str>,
     allow_dial: bool,
@@ -902,7 +931,11 @@ async fn flush_server_session(
                 let _ = tx.send(pkt).await;
             }
         } else if pid.starts_with("fake-") {
-            if let Some(socket) = st.backend.get(&pid) {
+            if let Some(ft) = server_fakes.get(&pid) {
+                if let Some(addr) = st.path_addrs.get(&pid) {
+                    let _ = ft.send_frame(addr.1, &pkt).await;
+                }
+            } else if let Some(socket) = st.backend.get(&pid) {
                 let _ = socket.send(&pkt).await;
             }
         } else if let Some(addr) = st.path_addrs.get(&pid) {
@@ -963,14 +996,19 @@ async fn run_client(
     {
         return Err("invalid paths or benchmark arguments".into());
     }
-    if transport != "udp" && ca.is_none() {
+    if matches!(transport.as_str(), "tls" | "quic" | "auto") && ca.is_none() {
         return Err("TLS requires --ca".into());
+    }
+    if transport == "faketcp" {
+        cfg.carrier.allow_faketcp = true;
     }
     let mem_store = PathMemoryStore::new(cfg.resume.memory_ttl_s, memory_file);
 
     let mut session = KazeSession::new(true, cfg.clone(), None, cap::ALL, false, Some(mem_store));
 
     let mut udp_sockets: HashMap<String, Arc<UdpSocket>> = HashMap::new();
+    let mut fake_paths: HashMap<String, Arc<kaze::faketcp::FakeTcp>> = HashMap::new();
+    let mut fake_remotes: HashMap<String, SocketAddr> = HashMap::new();
 
     let num_paths = paths.clamp(1, 16);
     if transport == "udp" || transport == "auto" {
@@ -1020,62 +1058,81 @@ async fn run_client(
     let mut tls_out_tx: Option<mpsc::Sender<Vec<u8>>> = None;
     let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<Vec<u8>>(512);
     if transport == "quic" {
-        tls_out_tx = Some(
-            quic::client(
-                &server,
-                &server_name,
-                build_tls_connector(ca.as_ref())?,
-                tls_in_tx.clone(),
-            )
-            .await?,
-        );
+        tls_out_tx =
+            Some(quic::client(&server, &server_name, cfg.psk.clone(), tls_in_tx.clone()).await?);
         session.attach_carrier("tls".into(), "quic".into());
+    } else if transport == "faketcp" {
+        let remotes = ports::resolve(&server).await?;
+        for (i, remote) in remotes.iter().copied().enumerate() {
+            let local = if remote.is_ipv4() {
+                "0.0.0.0:0".parse().unwrap()
+            } else {
+                "[::]:0".parse().unwrap()
+            };
+            let ft =
+                std::sync::Arc::new(kaze::faketcp::FakeTcp::bind(local, remotes.clone()).await?);
+            ft.connect(remote).await?;
+            let _ = ft.wait_established(remote).await;
+            let pid = format!("fake-{i}");
+            session.attach_carrier(pid.clone(), "faketcp".into());
+            let tx = udp_in_tx.clone();
+            let ft2 = ft.clone();
+            let pid2 = pid.clone();
+            tokio::spawn(async move {
+                loop {
+                    match ft2.recv_frame().await {
+                        Ok((_, pkt)) => {
+                            if tx.send((pid2.clone(), pkt)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            fake_paths.insert(pid.clone(), ft);
+            fake_remotes.insert(pid, remote);
+        }
     } else if transport != "udp" {
-        let taddr = tls_server.clone().unwrap_or_else(|| first_port(&server));
-        let connector = TlsConnector::from(Arc::new(build_tls_connector(ca.as_ref())?));
-        let tcp = TcpStream::connect(&taddr)
-            .await
-            .map_err(|e| format!("TLS TCP connect {taddr}: {e}"))?;
-        let _ = tcp.set_nodelay(true);
-        let sni = rustls::pki_types::ServerName::try_from(server_name.clone())
-            .map_err(|e| format!("invalid SNI {server_name}: {e}"))?;
-        let tls = connector
-            .connect(sni, tcp)
-            .await
-            .map_err(|e| format!("TLS 1.3 handshake {taddr}: {e}"))?;
-        eprintln!(
-            "[kaze] TLS group {:?}",
-            tls.get_ref()
-                .1
-                .negotiated_key_exchange_group()
-                .map(|g| g.name())
-        );
-        let (mut rd, mut wr) = tokio::io::split(tls);
+        let remotes = ports::resolve(&tls_server.clone().unwrap_or_else(|| server.clone())).await?;
+        let mut last_err = "TLS connect failed".to_string();
+        let mut connected = None;
+        for remote in remotes {
+            match TcpStream::connect(remote).await {
+                Ok(tcp) => {
+                    let _ = tcp.set_nodelay(true);
+                    match tls13::client_handshake(tcp, &cfg.psk, &server_name, ca.as_deref()).await
+                    {
+                        Ok(tls) => {
+                            connected = Some(tls);
+                            break;
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(e) => last_err = format!("TLS TCP connect {remote}: {e}"),
+            }
+        }
+        let mut tls = connected.ok_or(last_err)?;
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(512);
         tokio::spawn(async move {
-            while let Some(pkt) = out_rx.recv().await {
-                let mut frame = Vec::with_capacity(2 + pkt.len());
-                frame.extend_from_slice(&(pkt.len() as u16).to_be_bytes());
-                frame.extend_from_slice(&pkt);
-                if !matches!(
-                    tokio::time::timeout(Duration::from_secs(15), wr.write_all(&frame)).await,
-                    Ok(Ok(()))
-                ) {
-                    break;
+            loop {
+                tokio::select! {
+                    Some(pkt) = out_rx.recv() => {
+                        if tls.write_frame(&pkt).await.is_err() { break; }
+                    }
+                    incoming = tls.read_frame() => {
+                        match incoming {
+                            Ok(pkt) => { if frame_tx.send(pkt).await.is_err() { break; } }
+                            Err(_) => break,
+                        }
+                    }
                 }
             }
         });
         tokio::spawn(async move {
-            let mut len_buf = [0u8; 2];
-            loop {
-                if rd.read_exact(&mut len_buf).await.is_err() {
-                    break;
-                }
-                let len = u16::from_be_bytes(len_buf) as usize;
-                let mut pkt = vec![0u8; len];
-                if rd.read_exact(&mut pkt).await.is_err() {
-                    break;
-                }
+            while let Some(pkt) = frame_rx.recv().await {
                 if tls_in_tx.send(pkt).await.is_err() {
                     break;
                 }
@@ -1096,16 +1153,26 @@ async fn run_client(
 
     let mut init_pid = if matches!(transport.as_str(), "tls" | "quic") {
         "tls".to_string()
+    } else if transport == "faketcp" {
+        "fake-0".to_string()
     } else {
         "udp-0".to_string()
     };
     session.send_hello(&init_pid, now0);
-    flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+    flush_client_outbox(
+        &mut session,
+        &udp_sockets,
+        &fake_paths,
+        &fake_remotes,
+        tls_out_tx.as_ref(),
+    )
+    .await;
 
     let mut candidates: Vec<_> = udp_sockets
         .keys()
         .filter(|id| id.starts_with("udp-"))
         .cloned()
+        .chain(fake_paths.keys().cloned())
         .collect();
     candidates.sort();
     let mut retry = 0;
@@ -1119,12 +1186,12 @@ async fn run_client(
             Some((pid, pkt)) = udp_in_rx.recv() => {
                 let now = mono_secs(origin);
                 if session.on_packet(&pkt,&pid,now) && !session.handshake_complete{init_pid=pid.clone();}
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             Some(pkt) = tls_in_rx.recv() => {
                 let now = mono_secs(origin);
                 session.on_packet(&pkt, "tls", now);
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             _ = retry_int.tick() => {
                 let now = mono_secs(origin);
@@ -1134,7 +1201,7 @@ async fn run_client(
                     let next=if fallback{"tls"}else if !candidates.is_empty() && session.response.is_none(){retry+=1;&candidates[retry%candidates.len()]}else{&init_pid};
                     session.send_hello(next, now);
                 }
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
         }
     }
@@ -1277,18 +1344,18 @@ async fn run_client(
                 let now = mono_secs(origin);
                 session.on_packet(&pkt,&pid,now);
                 drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             Some(pkt) = tls_in_rx.recv() => {
                 let now = mono_secs(origin);
                 session.on_packet(&pkt, "tls", now);
                 drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             Some(ip_pkt) = tun_rx.recv() => {
                 let now = mono_secs(origin);
                 session.send_datagram(&ip_pkt, now, None);
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             Some(conn) = new_tcp_rx.recv(), if pending.is_none() => {
                 let now = mono_secs(origin);
@@ -1300,12 +1367,12 @@ async fn run_client(
                 });
                 pending=Some(StreamEvent::Data(conn.stream_id,conn.init_cmd));retry_event(&mut session,&mut pending,now);
                 spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone());
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             Some(ev) = stream_ev_rx.recv(), if pending.is_none() => {
                 pending=Some(ev);
                 retry_event(&mut session,&mut pending,mono_secs(origin));
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             _ = bench_tick.tick(), if bench => {
                 let now = mono_secs(origin);
@@ -1318,14 +1385,20 @@ async fn run_client(
                     if session.send_datagram(&payload, now, path) {
                         accepted+=1;bench_sent.insert(bench_seq, now);
                     }
-                    flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                    flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
                 }
             }
             _ = tick_ms_int.tick() => {
                 let now = mono_secs(origin);
                 session.tick_ms(now); if session.timed_out{return Err("session timed out".into())} retry_event(&mut session,&mut pending,now);
+                if session.handshake_complete && now - session.last_rx > 2.0 && !candidates.is_empty() {
+                    retry = retry.wrapping_add(1);
+                    let next = candidates[retry % candidates.len()].clone();
+                    session.send_datagram(b"failover", now, Some(&next));
+                    session.metrics.record_loop_trigger("path", "port_failover");
+                }
                 drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             _ = tick_sec_int.tick() => {
                 let now = mono_secs(origin);
@@ -1335,13 +1408,13 @@ async fn run_client(
                     last_score = now;
                     eprintln!("[kaze] {}", session.metrics.snapshot_json());
                 }
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             _ = tick_10s_int.tick() => {
                 let now = mono_secs(origin);
                 let _ = session.tick_10sec(now, now-session.last_rx>session.cfg.keepalive_s*2.0);
                 if now-last_save>=10.0{session.save_path_memory(&server, &net_fp, wall_secs());last_save=now;}
-                flush_client_outbox(&mut session, &udp_sockets, tls_out_tx.as_ref()).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             _ = tokio::signal::ctrl_c() => {
                 session.save_path_memory(&server, &net_fp, wall_secs());
@@ -1447,12 +1520,18 @@ async fn drain_client_rx(
 async fn flush_client_outbox(
     session: &mut KazeSession,
     udp_sockets: &HashMap<String, Arc<UdpSocket>>,
+    fake_paths: &HashMap<String, Arc<kaze::faketcp::FakeTcp>>,
+    fake_remotes: &HashMap<String, SocketAddr>,
     tls_out: Option<&mpsc::Sender<Vec<u8>>>,
 ) {
     while let Some((pid, pkt)) = session.outbox.pop_front() {
         if pid == "tls" {
             if let Some(tx) = tls_out {
                 let _ = tx.send(pkt).await;
+            }
+        } else if let Some(ft) = fake_paths.get(&pid) {
+            if let Some(remote) = fake_remotes.get(&pid) {
+                let _ = ft.send_frame(*remote, &pkt).await;
             }
         } else if let Some(sock) = udp_sockets.get(&pid) {
             let _ = sock.send(&pkt).await;
@@ -1467,7 +1546,6 @@ async fn flush_client_outbox(
 #[tokio::main]
 #[allow(deprecated)]
 async fn main() {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     eprintln!("[kaze] FEC {}", kaze::vector::backend());
     let cli = Cli::parse();
     let res = match cli.cmd {
@@ -1489,6 +1567,7 @@ async fn main() {
             tier,
             cert,
             key,
+            fallback,
             metrics,
             score,
             max_mbps,
@@ -1496,7 +1575,7 @@ async fn main() {
             Ok(psk_bytes) => {
                 run_server(
                     bind, tls_bind, transport, psk_bytes, target, allow_dial, tun, tun_cidr,
-                    tun_mtu, tier, cert, key, metrics, score, max_mbps,
+                    tun_mtu, tier, cert, key, fallback, metrics, score, max_mbps,
                 )
                 .await
             }

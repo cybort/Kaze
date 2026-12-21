@@ -423,3 +423,30 @@ fn short_stripe_flush_and_insufficient_parity() {
         }
     }
 }
+
+#[test]
+fn stripe_zero_loss_still_emits_one_repair_per_lane() {
+    let (mut c, mut s) = make_pair_caps(cap::ALL);
+    c.cfg.fec.stripe_size = 64;
+    c.path_mgr.paths.get_mut("udp-0").unwrap().loss_rate = 0.0;
+    c.path_mgr.paths.get_mut("udp-0").unwrap().probe_loss = 0.0;
+    for i in 0..64 {
+        assert!(c.send_stream(1, &[i as u8], 11.0));
+    }
+    let repairs = c
+        .outbox
+        .iter()
+        .filter(|(_, pkt)| pkt.len() > 3 && pkt[3] == kaze::wire::MsgType::StreamRepair as u8)
+        .count();
+    assert_eq!(repairs, 1, "0% loss keeps a one-packet repair floor");
+    for (pid, pkt) in c.outbox.drain(..).skip(1) {
+        s.on_packet(&pkt, &pid, 11.02);
+    }
+    assert_eq!(s.delivered_stream_data[&1].len(), 64);
+}
+
+#[test]
+fn vector_backend_is_reported() {
+    let name = kaze::vector::backend();
+    assert!(matches!(name, "avx512bw" | "avx2" | "neon" | "scalar"));
+}

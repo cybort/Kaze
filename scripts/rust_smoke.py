@@ -97,22 +97,30 @@ def bench(mode="udp"):
     addr = endpoint()
     srv = [exe, "server", "--bind", addr]
     cli = [exe, "client", "--server", addr, "--bench", "--seconds", "2", "--mbps", "3"]
-    if mode in ("tls", "quic"):
-        srv += ["--transport", mode, "--cert", sys.argv[2], "--key", sys.argv[3]]
-        cli += ["--transport", mode, "--ca", sys.argv[4], "--server-name", "localhost"]
+    transport = "tls" if mode == "tls-range" else mode
+    if transport in ("tls", "quic"):
+        srv += ["--transport", transport, "--cert", sys.argv[2], "--key", sys.argv[3]]
+        cli += ["--transport", transport, "--ca", sys.argv[4], "--server-name", "localhost"]
     with contextlib.ExitStack() as stack:
-        if mode == "range":
+        if mode in ("range", "tls-range"):
             port=int(addr.split(":")[1])
             assert port < 65535
             srv[3]=f"127.0.0.1:{port}-{port+1}"
             cli[3]=f"127.0.0.1:{port-1}-{port+1}"
-        if mode == "middle":
+        if mode in ("middle", "middle-range"):
             front=endpoint()
             env = os.environ.copy()
             del env["KAZE_PSK"]
+            if mode == "middle-range":
+                port=int(front.split(":")[1])
+                assert port < 65535
+                front=f"127.0.0.1:{port}-{port+1}"
+                up=int(addr.split(":")[1])
+                addr=f"127.0.0.1:{up}-{up+1}"
+                srv[3]=addr
             stack.enter_context(process([exe, "middle", "--bind", front, "--upstream", addr,
                                          "--from", "127.0.0.1"], env=env))
-            cli[3]=front
+            cli[3]=front.split("-")[0] if mode=="middle-range" else front
         stack.enter_context(process(srv))
         time.sleep(0.5)
         out = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
@@ -127,6 +135,49 @@ def bench(mode="udp"):
         assert result["received"] > 0 and result["loss_pct"] < 5
 
 
+def fallback_probe():
+    import ssl
+    site = endpoint()
+    import subprocess as sp
+    site_proc = sp.Popen([
+        "openssl", "s_server", "-quiet", "-accept", site.split(":")[1],
+        "-cert", sys.argv[2], "-key", sys.argv[3], "-www"
+    ])
+    try:
+        time.sleep(0.3)
+        addr = endpoint()
+        srv = [exe, "server", "--bind", addr, "--transport", "tls", "--cert", sys.argv[2],
+               "--key", sys.argv[3], "--fallback", site, "--target", "127.0.0.1:9"]
+        with process(srv):
+            time.sleep(0.4)
+            raw = socket.create_connection(("127.0.0.1", int(addr.split(":")[1])), 5)
+            ctx = ssl._create_unverified_context()
+            tls = ctx.wrap_socket(raw, server_hostname="localhost")
+            tls.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            data = tls.recv(200)
+            assert b"HTTP" in data or b"s_server" in data or len(data) > 0, data
+            print("fallback OK", flush=True)
+    finally:
+        site_proc.terminate()
+        site_proc.wait(3)
+
+
+def faketcp_smoke():
+    os.environ["KAZE_FAKETCP_USERSPACE"] = "1"
+    addr = endpoint()
+    srv = [exe, "server", "--bind", addr, "--transport", "faketcp"]
+    cli = [exe, "client", "--server", addr, "--transport", "faketcp", "--bench", "--seconds", "2", "--mbps", "3"]
+    with process(srv):
+        time.sleep(0.6)
+        out = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+        print(out.stderr.decode(), file=sys.stderr)
+        out.check_returncode()
+        result = json.loads(out.stdout)
+        print(result, flush=True)
+        assert result["received"] > 0
+    os.environ.pop("KAZE_FAKETCP_USERSPACE", None)
+
+
 with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Mirror) as service:
     port = service.server_address[1]
     threading.Thread(target=service.serve_forever, daemon=True).start()
@@ -138,6 +189,10 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Mirror) as service:
     bench()
     bench("range")
     bench("middle")
+    bench("middle-range")
     if len(sys.argv) == 5:
         bench("tls")
         bench("quic")
+        bench("tls-range")
+        fallback_probe()
+        faketcp_smoke()

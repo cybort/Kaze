@@ -19,7 +19,7 @@ pub async fn resolve(value: &str) -> Result<Vec<SocketAddr>, String> {
     Ok((a..=b).map(|p| SocketAddr::new(addr.ip(), p)).collect())
 }
 pub struct Ports {
-    sockets: Vec<Arc<UdpSocket>>,
+    pub sockets: Vec<Arc<UdpSocket>>,
     pub rx: mpsc::Receiver<(usize, SocketAddr, Vec<u8>)>,
 }
 impl Ports {
@@ -52,36 +52,67 @@ impl Ports {
     }
 }
 
-// Each downstream address gets a distinct connected UDP socket. No session
-// keys or destination supplied by a packet are used by the relay.
+pub async fn listen_tcp(bind: &str) -> Result<Vec<tokio::net::TcpListener>, String> {
+    let mut listeners = Vec::new();
+    for addr in resolve(bind).await? {
+        listeners.push(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("TCP bind {addr}: {e}"))?,
+        );
+    }
+    Ok(listeners)
+}
+
+// Each downstream address and listen port gets a distinct connected UDP socket.
+// The relay never sees session keys and never decrypts payloads.
 pub async fn relay(bind: String, upstream: String, from: std::net::IpAddr) -> Result<(), String> {
     use std::{
         collections::HashMap,
         time::{Duration, Instant},
     };
-    let front = Arc::new(UdpSocket::bind(bind).await.map_err(|e| e.to_string())?);
-    let target = tokio::net::lookup_host(upstream)
-        .await
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("invalid upstream")?;
-    let mut flows =
-        HashMap::<SocketAddr, (Arc<UdpSocket>, Instant, tokio::task::JoinHandle<()>)>::new();
+    let fronts = resolve(&bind).await?;
+    let ups = resolve(&upstream).await?;
+    if fronts.len() != ups.len() && ups.len() != 1 {
+        return Err(
+            "middle bind and upstream ranges must match or upstream be a single port".into(),
+        );
+    }
+    let (tx, mut rx) = mpsc::channel::<(usize, SocketAddr, Vec<u8>)>(1024);
+    let mut sockets = Vec::new();
+    for (i, addr) in fronts.iter().copied().enumerate() {
+        let sock = Arc::new(UdpSocket::bind(addr).await.map_err(|e| e.to_string())?);
+        sockets.push(sock.clone());
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4097];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                if tx.send((i, peer, buf[..n].to_vec())).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut flows = HashMap::<
+        (usize, SocketAddr),
+        (Arc<UdpSocket>, Instant, tokio::task::JoinHandle<()>),
+    >::new();
     let mut sweep = tokio::time::interval(Duration::from_secs(5));
-    let mut buf = [0; 4097];
     loop {
         tokio::select! {
             _=sweep.tick()=>flows.retain(|_,(_,last,task)|{
                 if last.elapsed().as_secs()>=60 {task.abort();false}else{!task.is_finished()}
             }),
-            packet=front.recv_from(&mut buf)=>{
-                let(n,peer)=packet.map_err(|e|e.to_string())?;
+            packet=rx.recv()=>{
+                let Some((index,peer,raw))=packet else {break};
+                let n=raw.len();
                 if peer.ip()!=from||n>4096{continue}
-                if flows.len()>=64&&!flows.contains_key(&peer){continue}
-                if let std::collections::hash_map::Entry::Vacant(slot)=flows.entry(peer){
+                if flows.len()>=256&&!flows.contains_key(&(index,peer)){continue}
+                let target = ups[if ups.len()==1 {0} else {index.min(ups.len()-1)}];
+                if let std::collections::hash_map::Entry::Vacant(slot)=flows.entry((index,peer)){
                     let back=Arc::new(UdpSocket::bind(if target.is_ipv4(){"0.0.0.0:0"}else{"[::]:0"}).await.map_err(|e|e.to_string())?);
                     back.connect(target).await.map_err(|e|e.to_string())?;
-                    let (src,dst)=(back.clone(),front.clone());
+                    let (src,dst)=(back.clone(),sockets[index].clone());
                     let task=tokio::spawn(async move{
                         let mut b=[0;4097];
                         while let Ok(n)=src.recv(&mut b).await{
@@ -90,12 +121,13 @@ pub async fn relay(bind: String, upstream: String, from: std::net::IpAddr) -> Re
                     });
                     slot.insert((back,Instant::now(),task));
                 }
-                let (sock,last,_)=flows.get_mut(&peer).unwrap();
+                let (sock,last,_)=flows.get_mut(&(index,peer)).unwrap();
                 *last=Instant::now();
-                let _=sock.send(&buf[..n]).await;
+                let _=sock.send(&raw).await;
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
