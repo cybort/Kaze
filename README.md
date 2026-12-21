@@ -15,7 +15,7 @@ Kaze 是实验性的弱网隧道。Rust CLI 提供固定 TCP 转发、SOCKS5 CON
 | macOS | Intel、Apple Silicon | tar.gz |
 | Windows MSVC | x86_64 | zip |
 
-从源码构建需要 Rust stable。Linux 还需 C 工具链。使用以下命令可复现依赖版本。
+从源码构建需要 Rust 1.89 或更新的 stable，以便在稳定工具链上编译 AVX-512 内核。Linux 还需 C 工具链。使用以下命令可复现依赖版本。
 
 ```bash
 cargo test --locked
@@ -57,31 +57,31 @@ cargo build --locked --release
 ./kaze client --server 127.0.0.1:9000-9003 --listen 127.0.0.1:8080
 ```
 
-UDP 支持 1–16 个连续端口，路径数取端口数与 `--paths` 的较大值。握手按端口重试。建立会话后，每端每 250 ms 分别测量各路径的发送成功率。反馈可以走另一条路径。优先使用丢包少的路径，结合往返时间与切换阈值减少抖动。无反馈超过 1.5 秒或四倍平滑 RTT 中的较大值时降低优先级，保留探测以便恢复。
+UDP、QUIC、TLS 和 fake-TCP 都支持 1–16 个连续端口。路径数取端口数与 `--paths` 的较大值。握手按端口重试。建立会话后，每端每 250 ms 分别测量各路径的发送成功率。反馈可以走另一条路径。优先使用丢包少的路径，结合往返时间与切换阈值减少抖动。无反馈超过 1.5 秒或四倍平滑 RTT 中的较大值时降低优先级，保留探测以便恢复。会话进行中若超过 2 秒没有收到对端数据，客户端会轮换端口段中的下一端口并继续发送，用于端口被封或整段路径中断后的恢复。
 
-`KAZE_STRIPE_SIZE` 可设为 64–256，默认 128。数据立即发送，条带填满、切换路径或空闲 12 ms 后的下一次调度发送修复包。超过 128 包时按奇偶序号分两组。每组按测得丢包率 p 计算 ceil(k × p / (1 − p))，限 1–64 包，受发送预算约束。接收端在每组独立恢复，冗余不足时保留 SACK 重传。TCP/TLS 不附加流修复包。启动日志显示 RS 运算内核，依次检测 x86-64 AVX-512BW、AVX2 或 ARM64 NEON，其余使用标量实现。
+`KAZE_STRIPE_SIZE` 可设为 64–256，默认 128。数据立即发送，条带填满、切换路径或空闲 12 ms 后的下一次调度发送修复包。超过 128 包时按奇偶序号分两组。每组按测得丢包率 p 计算 ceil(k × p / (1 − p))；p 为 0 时仍保留 1 个修复包，其余情况限制在 1–64 包，并受发送预算约束。接收端在每组独立恢复，冗余不足时保留 SACK 重传。TCP/TLS 不附加流修复包。启动日志显示 RS 运算内核，依次检测 x86-64 AVX-512BW、AVX2 或 ARM64 NEON，其余使用标量实现。
 
 ### 固定目标 UDP 中继
 
 ```bash
-./kaze middle --bind 127.0.0.1:9100 --upstream 127.0.0.1:9000 --from 127.0.0.1
-./kaze client --server 127.0.0.1:9100 --listen 127.0.0.1:8080
+./kaze middle --bind 127.0.0.1:9100-9103 --upstream 127.0.0.1:9000-9003 --from 127.0.0.1
+./kaze client --server 127.0.0.1:9100-9103 --listen 127.0.0.1:8080
 ```
 
-在 9000 端口运行前述单端口服务端。只在客户端和服务端配置 PSK。中继按来源地址和端口维护最多 64 个映射，客户端静默 60 秒后回收。中继能看到地址、时间、包长和公开帧头，无法解密会话载荷。来源 IP 筛选不能认证发送者，请另外限制网络访问。该模式用于 Kaze，两端及中继均未验证与 tsubasa 的协议互通。
+中继的 `--bind` 与 `--upstream` 都可以是端口段；上游若只给一个端口，则所有入口都转到该端口。只在客户端和服务端配置 PSK。中继按入口端口、来源地址和端口维护最多 256 个映射，客户端静默 60 秒后回收。中继能看到地址、时间、包长和公开帧头，无法解密会话载荷。来源 IP 筛选不能认证发送者，请另外限制网络访问。该模式用于 Kaze，两端及中继均未验证与 tsubasa 的协议互通。
 
-### QUIC、TLS 与外部 FakeTCP
+### QUIC、TLS、Chrome 外形与 fake-TCP
 
 ```bash
-./kaze server --bind 127.0.0.1:9000 --transport auto --cert server.pem --key server.key --target 127.0.0.1:8000
-./kaze client --server 127.0.0.1:9000 --transport auto --ca ca.pem --server-name localhost --listen 127.0.0.1:8080
+./kaze server --bind 127.0.0.1:9000-9003 --transport auto --cert server.pem --key server.key --fallback 127.0.0.1:443 --target 127.0.0.1:8000
+./kaze client --server 127.0.0.1:9000-9003 --transport auto --ca ca.pem --server-name localhost --listen 127.0.0.1:8080
 ```
 
---transport udp 为默认值。tls 只接收 TLS 流量。auto 要求启动时能建立经过证书验证的 TLS 连接，默认复用 UDP 的首个端口号，可通过 --tls-bind 和 --tls-server 分开指定。--server-name 必须匹配证书 SAN。TLS 内仍有 PSK 认证和会话加密。
+--transport udp 为默认值。tls 只接收 TLS 流量。auto 同时监听 UDP 与 TLS 端口段。--server-name 必须匹配证书 SAN。TLS 内仍有 PSK 认证和会话加密。
 
-将上面两条命令的 `--transport auto` 同时改为 `--transport quic` 即可使用单端口 QUIC。优先使用 QUIC DATAGRAM，超过当前数据报上限的帧走独立单向流。TLS 和 QUIC 使用 rustls，ALPN 为 kaze/2，优先协商 X25519MLKEM768。无重试时外层 TLS 1.3 可以在一个往返内完成密钥协商，内层 Kaze 仍需独立四步握手。纯 UDP 沿用原有密钥交换。未实现浏览器指纹仿真、站点转发或系统 TCP 指纹仿真。
+将上面两条命令的 `--transport auto` 同时改为 `--transport quic` 即可使用 QUIC 端口段。TLS ClientHello 按 Chrome 158 抓包特征构造：GREASE、扩展乱序、ALPN `h2`/`http/1.1`、密钥份额 X25519MLKEM768 与 X25519，JA4 为 `t13d1517h2_8daaf6152771_cb7bf5808d99`。QUIC Initial 使用版本 1、8 字节 DCID、空 SCID、从 1 开始的包序号，并把数据报填充到 1250 字节，内部 ClientHello 使用 ALPN `h3` 与 Chrome 传输参数。外层在 1 个往返内完成后量子混合密钥就绪。服务端用 `--fallback` 把无法通过 PSK 识别的 TCP/TLS 或 UDP/QUIC 探测透明转到真实网站，探测方看到的是该网站的证书与响应。
 
-UDP 和 auto 支持原有的 FakeTCP 外部后端。两个环境变量也接受长度相等且互不重叠的连续端口段，例如 `KAZE_LOCAL_PORT=7100-7103` 与 `KAZE_BACKEND_PORT=7200-7203`，按位置配对。Windows 也需单独部署外部后端。两端各自设置 KAZE_LOCAL_PORT 与 KAZE_BACKEND_PORT 为两个不同的本机 UDP 端口，外部程序在后者接收并从该端口回传完整 Kaze 帧。两端的外部程序负责实际链路和权限。仅 UDP 和 FakeTCP 注册时可双向切换，追加 TLS 后按 UDP → FakeTCP → TLS → UDP 轮转。迁移时重新换钥，旧路径排空 200 ms。没有内置 raw socket、Npcap 或 WinDivert 驱动。CI 覆盖载体切换状态机，未验证第三方后端的实际网络表现。
+`--transport faketcp` 使用仓库内实现的 fake-TCP。报文按 Linux 协议栈构造：TTL 64、IPv4 DF、窗口 64240、SYN 选项顺序 MSS / SACK Permitted / Timestamps / NOP / Window Scale，并维护序列号与确认号。Linux 在具备 `CAP_NET_RAW` 时走原始套接字；Windows 在存在 `WinDivert.dll` 时走 WinDivert。无上述权限时可用 `KAZE_FAKETCP_USERSPACE=1` 在本机用 UDP 承载同样的 IP/TCP 报文，便于测试。服务端与客户端都接受真实线路上的端口段。
 
 ### Linux TUN
 

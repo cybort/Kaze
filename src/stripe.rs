@@ -80,7 +80,10 @@ impl KazeSession {
                 .cloned()
                 .collect();
             let k = shards.len();
-            let count = ((k as f64 * loss / (1.0 - loss)).ceil() as usize).clamp(1, 64);
+            let raw = (k as f64 * loss / (1.0 - loss)).ceil() as usize;
+            // A zero measured loss still emits one repair so a short flush can
+            // recover a single missing packet without waiting for retransmission.
+            let count = if loss <= 0.0 { 1 } else { raw.clamp(1, 64) };
             let rows: Vec<_> = (0..count).collect();
             for (row, parity) in ReedSolomonCodec::encode_parity(&shards, &rows) {
                 let mut pt = sid.to_be_bytes().to_vec();
