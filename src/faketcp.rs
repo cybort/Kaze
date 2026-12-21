@@ -185,8 +185,8 @@ pub fn decode(raw: &[u8]) -> Result<TcpPacket, &'static str> {
     let seq = u32::from_be_bytes(tcp[4..8].try_into().unwrap());
     let ack = u32::from_be_bytes(tcp[8..12].try_into().unwrap());
     let off = ((tcp[12] >> 4) as usize) * 4;
-    if tcp.len() < off {
-        return Err("short options");
+    if off < 20 || tcp.len() < off {
+        return Err("bad tcp offset");
     }
     Ok(TcpPacket {
         src: SocketAddr::new(src, sport),
@@ -247,7 +247,11 @@ struct Conn {
     snd_nxt: u32,
     rcv_nxt: u32,
     ts_recent: u32,
+    created: std::time::Instant,
 }
+
+const MAX_HALF_OPEN: usize = 64;
+const HALF_OPEN_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct FakeTcp {
     local: SocketAddr,
@@ -264,13 +268,17 @@ enum Wire {
 struct RawIo {
     #[cfg(target_os = "linux")]
     fd: i32,
+    #[cfg(target_os = "linux")]
+    ipv6: bool,
+    #[cfg(windows)]
+    handle: isize,
 }
 
 impl FakeTcp {
     pub async fn bind(local: SocketAddr, remotes: Vec<SocketAddr>) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel(512);
         let wire = if raw_available() {
-            let raw = RawIo::open()?;
+            let raw = RawIo::open(local.is_ipv6())?;
             raw.spawn_recv(tx.clone());
             Wire::Raw(raw)
         } else {
@@ -326,6 +334,7 @@ impl FakeTcp {
                 snd_nxt: seq.wrapping_add(1),
                 rcv_nxt: 0,
                 ts_recent: 0,
+                created: std::time::Instant::now(),
             },
         );
         self.send_raw(&encode(&pkt), remote).await
@@ -389,14 +398,16 @@ impl FakeTcp {
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            if pkt.dst.port() != self.local.port() && self.local.port() != 0 {
-                // still accept when bound to a specific port
+            if self.local.port() != 0 && pkt.dst.port() != self.local.port() {
+                continue;
             }
+            self.expire_half_open().await;
             if pkt.flags & TCP_SYN != 0 && pkt.flags & TCP_ACK == 0 {
                 let ts = now_ts();
                 let seq = rand::random::<u32>() | 1;
+                let reply_src = self.reply_source(pkt.dst);
                 let synack = TcpPacket {
-                    src: self.local,
+                    src: reply_src,
                     dst: pkt.src,
                     seq,
                     ack: pkt.seq.wrapping_add(1),
@@ -408,15 +419,22 @@ impl FakeTcp {
                     payload: Vec::new(),
                     ipv6: pkt.ipv6,
                 };
-                self.conns.lock().await.insert(
-                    pkt.src,
-                    Conn {
-                        state: State::SynRecv,
-                        snd_nxt: seq.wrapping_add(1),
-                        rcv_nxt: pkt.seq.wrapping_add(1),
-                        ts_recent: extract_ts(&pkt.options),
-                    },
-                );
+                {
+                    let mut conns = self.conns.lock().await;
+                    if conns.len() >= MAX_HALF_OPEN && !conns.contains_key(&pkt.src) {
+                        continue;
+                    }
+                    conns.insert(
+                        pkt.src,
+                        Conn {
+                            state: State::SynRecv,
+                            snd_nxt: seq.wrapping_add(1),
+                            rcv_nxt: pkt.seq.wrapping_add(1),
+                            ts_recent: extract_ts(&pkt.options),
+                            created: std::time::Instant::now(),
+                        },
+                    );
+                }
                 let _ = self.send_raw(&encode(&synack), pkt.src).await;
                 continue;
             }
@@ -426,7 +444,7 @@ impl FakeTcp {
                     conn.state = State::Established;
                     conn.rcv_nxt = pkt.seq.wrapping_add(1);
                     let ack = TcpPacket {
-                        src: self.local,
+                        src: self.reply_source(pkt.dst),
                         dst: pkt.src,
                         seq: conn.snd_nxt,
                         ack: conn.rcv_nxt,
@@ -463,6 +481,19 @@ impl FakeTcp {
         }
     }
 
+    fn reply_source(&self, dst: SocketAddr) -> SocketAddr {
+        if self.local.ip().is_unspecified() {
+            SocketAddr::new(dst.ip(), self.local.port())
+        } else {
+            self.local
+        }
+    }
+
+    async fn expire_half_open(&self) {
+        let mut conns = self.conns.lock().await;
+        conns.retain(|_, c| c.state == State::Established || c.created.elapsed() < HALF_OPEN_TTL);
+    }
+
     async fn send_raw(&self, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
         match &self.wire {
             Wire::Udp(sock) => sock
@@ -484,7 +515,13 @@ fn extract_ts(opts: &[u8]) -> u32 {
             8 if i + 9 < opts.len() => {
                 return u32::from_be_bytes(opts[i + 2..i + 6].try_into().unwrap());
             }
-            _n if i + 1 < opts.len() => i += opts[i + 1] as usize,
+            _ if i + 1 < opts.len() => {
+                let len = opts[i + 1] as usize;
+                if len < 2 || i + len > opts.len() {
+                    break;
+                }
+                i += len;
+            }
             _ => break,
         }
     }
@@ -526,28 +563,31 @@ impl RawIo {
         }
     }
 
-    fn open() -> Result<Self, String> {
+    fn open(ipv6: bool) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
-            let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_TCP) };
+            let fd = unsafe {
+                libc::socket(
+                    if ipv6 { libc::AF_INET6 } else { libc::AF_INET },
+                    libc::SOCK_RAW,
+                    libc::IPPROTO_TCP,
+                )
+            };
             if fd < 0 {
                 return Err("raw socket requires CAP_NET_RAW".into());
             }
-            let hdrincl: i32 = 1;
-            unsafe {
-                libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_IP,
-                    libc::IP_HDRINCL,
-                    &hdrincl as *const _ as *const _,
-                    4,
-                );
-            }
-            Ok(Self { fd })
+            Ok(Self { fd, ipv6 })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
         {
-            Ok(Self {})
+            let _ = ipv6;
+            let handle = windivert_open()?;
+            Ok(Self { handle })
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = ipv6;
+            Err("raw fake-tcp is implemented for Linux and Windows".into())
         }
     }
 
@@ -568,7 +608,24 @@ impl RawIo {
                 }
             });
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let handle = self.handle;
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                loop {
+                    match windivert_recv(handle, &mut buf) {
+                        Ok(n) if n > 0 => {
+                            if let Ok(pkt) = decode(&buf[..n]) {
+                                let _ = tx.blocking_send((pkt.src, buf[..n].to_vec()));
+                            }
+                        }
+                        _ => continue,
+                    }
+                }
+            });
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = tx;
         }
@@ -577,51 +634,102 @@ impl RawIo {
     fn send(&self, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
         #[cfg(target_os = "linux")]
         {
-            let send_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_RAW) };
-            if send_fd < 0 {
-                return Err("raw send socket".into());
+            if remote.is_ipv6() != self.ipv6 {
+                return Err("raw socket address family mismatch".into());
             }
-            let hdrincl: i32 = 1;
-            unsafe {
-                libc::setsockopt(
-                    send_fd,
-                    libc::IPPROTO_IP,
-                    libc::IP_HDRINCL,
-                    &hdrincl as *const _ as *const _,
-                    4,
-                );
-            }
-            let addr = libc::sockaddr_in {
-                sin_family: libc::AF_INET as _,
-                sin_port: 0,
-                sin_addr: libc::in_addr {
-                    s_addr: match remote.ip() {
-                        IpAddr::V4(ip) => u32::from_ne_bytes(ip.octets()),
-                        _ => 0,
+            if self.ipv6 {
+                let send_fd =
+                    unsafe { libc::socket(libc::AF_INET6, libc::SOCK_RAW, libc::IPPROTO_RAW) };
+                if send_fd < 0 {
+                    return Err("raw send socket".into());
+                }
+                let hdrincl: i32 = 1;
+                unsafe {
+                    libc::setsockopt(
+                        send_fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_HDRINCL,
+                        &hdrincl as *const _ as *const _,
+                        4,
+                    );
+                }
+                let IpAddr::V6(ip) = remote.ip() else {
+                    unsafe { libc::close(send_fd) };
+                    return Err("expected ipv6".into());
+                };
+                let addr = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as _,
+                    sin6_port: 0,
+                    sin6_flowinfo: 0,
+                    sin6_addr: libc::in6_addr {
+                        s6_addr: ip.octets(),
                     },
-                },
-                sin_zero: [0; 8],
-            };
-            let n = unsafe {
-                libc::sendto(
-                    send_fd,
-                    packet.as_ptr() as *const _,
-                    packet.len(),
-                    0,
-                    &addr as *const _ as *const _,
-                    std::mem::size_of_val(&addr) as _,
-                )
-            };
-            unsafe { libc::close(send_fd) };
-            if n < 0 {
-                Err("raw send failed".into())
+                    sin6_scope_id: 0,
+                };
+                let n = unsafe {
+                    libc::sendto(
+                        send_fd,
+                        packet.as_ptr() as *const _,
+                        packet.len(),
+                        0,
+                        &addr as *const _ as *const _,
+                        std::mem::size_of_val(&addr) as _,
+                    )
+                };
+                unsafe { libc::close(send_fd) };
+                if n < 0 {
+                    Err("raw send failed".into())
+                } else {
+                    Ok(())
+                }
             } else {
-                Ok(())
+                let send_fd =
+                    unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, libc::IPPROTO_RAW) };
+                if send_fd < 0 {
+                    return Err("raw send socket".into());
+                }
+                let hdrincl: i32 = 1;
+                unsafe {
+                    libc::setsockopt(
+                        send_fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_HDRINCL,
+                        &hdrincl as *const _ as *const _,
+                        4,
+                    );
+                }
+                let addr = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as _,
+                    sin_port: 0,
+                    sin_addr: libc::in_addr {
+                        s_addr: match remote.ip() {
+                            IpAddr::V4(ip) => u32::from_ne_bytes(ip.octets()),
+                            _ => 0,
+                        },
+                    },
+                    sin_zero: [0; 8],
+                };
+                let n = unsafe {
+                    libc::sendto(
+                        send_fd,
+                        packet.as_ptr() as *const _,
+                        packet.len(),
+                        0,
+                        &addr as *const _ as *const _,
+                        std::mem::size_of_val(&addr) as _,
+                    )
+                };
+                unsafe { libc::close(send_fd) };
+                if n < 0 {
+                    Err("raw send failed".into())
+                } else {
+                    Ok(())
+                }
             }
         }
         #[cfg(windows)]
         {
-            windivert_send(packet, remote)
+            windivert_send(self.handle, packet, remote)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -640,33 +748,78 @@ fn windivert_available() -> bool {
 }
 
 #[cfg(windows)]
-fn windivert_send(packet: &[u8], remote: SocketAddr) -> Result<(), String> {
-    let _ = remote;
+fn windivert_module() -> Result<windows_sys::Win32::Foundation::HMODULE, String> {
     unsafe {
         let module =
             windows_sys::Win32::System::LibraryLoader::LoadLibraryA(b"WinDivert.dll\0".as_ptr());
         if module.is_null() {
-            return Err("WinDivert.dll is required for Windows fake-TCP".into());
+            Err("WinDivert.dll is required for Windows fake-TCP".into())
+        } else {
+            Ok(module)
         }
+    }
+}
+
+#[cfg(windows)]
+fn windivert_open() -> Result<isize, String> {
+    unsafe {
+        let module = windivert_module()?;
         type OpenFn = unsafe extern "system" fn(*const i8, i32, i16, u64) -> isize;
-        type SendFn = unsafe extern "system" fn(isize, *const u8, u32, *mut u32, *const u8) -> i32;
         let open = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
             module,
             b"WinDivertOpen\0".as_ptr(),
+        )
+        .ok_or("WinDivertOpen missing")?;
+        let open: OpenFn = std::mem::transmute(open);
+        let handle = open(b"tcp\0".as_ptr() as *const i8, 0, 0, 0);
+        if handle == -1 {
+            Err("WinDivertOpen failed".into())
+        } else {
+            Ok(handle)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windivert_recv(handle: isize, buf: &mut [u8]) -> Result<usize, String> {
+    unsafe {
+        let module = windivert_module()?;
+        type RecvFn = unsafe extern "system" fn(isize, *mut u8, u32, *mut u32, *mut u8) -> i32;
+        let recv = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            module,
+            b"WinDivertRecv\0".as_ptr(),
+        )
+        .ok_or("WinDivertRecv missing")?;
+        let recv: RecvFn = std::mem::transmute(recv);
+        let mut n = 0u32;
+        let mut addr = [0u8; 80];
+        let ok = recv(
+            handle,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut n,
+            addr.as_mut_ptr(),
         );
+        if ok == 0 {
+            Err("WinDivertRecv failed".into())
+        } else {
+            Ok(n as usize)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windivert_send(handle: isize, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
+    let _ = remote;
+    unsafe {
+        let module = windivert_module()?;
+        type SendFn = unsafe extern "system" fn(isize, *const u8, u32, *mut u32, *const u8) -> i32;
         let send = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
             module,
             b"WinDivertSend\0".as_ptr(),
-        );
-        let (Some(open), Some(send)) = (open, send) else {
-            return Err("WinDivert exports missing".into());
-        };
-        let open: OpenFn = std::mem::transmute(open);
+        )
+        .ok_or("WinDivertSend missing")?;
         let send: SendFn = std::mem::transmute(send);
-        let handle = open(b"true\0".as_ptr() as *const i8, 0, 0, 0);
-        if handle == -1 {
-            return Err("WinDivertOpen failed".into());
-        }
         let mut written = 0u32;
         let addr = [0u8; 80];
         let ok = send(
@@ -740,6 +893,157 @@ mod tests {
         let raw6 = encode(&v6);
         assert_eq!(raw6[0] >> 4, 6);
         assert_eq!(decode(&raw6).unwrap().seq, 7);
+    }
+
+    #[test]
+    fn ipv6_raw_family_matches_endpoint() {
+        let local: SocketAddr = "[::1]:9000".parse().unwrap();
+        assert!(local.is_ipv6());
+        let v6 = TcpPacket {
+            src: "[::1]:40000".parse().unwrap(),
+            dst: local,
+            seq: 1,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            options: linux_syn_options(1440, 1, 7),
+            payload: Vec::new(),
+            ipv6: true,
+        };
+        let raw = encode(&v6);
+        assert_eq!(raw[0] >> 4, 6);
+        assert!(decode(&raw).unwrap().ipv6);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_windivert_recv_loop_is_wired() {
+        // The Windows receive path is compiled into RawIo::spawn_recv and calls
+        // WinDivertRecv. Without the driver this only checks the helper exists.
+        let _ = windivert_available();
+    }
+
+    #[test]
+    fn rejects_short_tcp_offset_and_zero_length_options() {
+        let mut raw = encode(&TcpPacket {
+            src: "192.0.2.1:40000".parse().unwrap(),
+            dst: "192.0.2.2:9000".parse().unwrap(),
+            seq: 1,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            options: linux_syn_options(1460, 1, 7),
+            payload: Vec::new(),
+            ipv6: false,
+        });
+        raw[20 + 12] = 0x40; // data offset 4, below the 20-byte minimum
+        assert!(decode(&raw).is_err());
+        assert_eq!(extract_ts(&[8, 0, 1, 2]), 0);
+        assert_eq!(extract_ts(&[2, 1]), 0);
+    }
+
+    #[tokio::test]
+    async fn listener_ignores_syn_for_other_ports() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let a = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let b = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let other = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let b = std::sync::Arc::new(b);
+        let other = std::sync::Arc::new(other);
+        let b_loop = b.clone();
+        let other_loop = other.clone();
+        tokio::spawn(async move {
+            let _ = b_loop.recv_frame().await;
+        });
+        tokio::spawn(async move {
+            let _ = other_loop.recv_frame().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.connect(b.local).await.unwrap();
+        let stray = TcpPacket {
+            src: a.local,
+            dst: other.local,
+            seq: 9,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            options: linux_syn_options(1460, 1, 7),
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        // Deliver a SYN aimed at another listener's port onto b's socket.
+        b.send_raw(&encode(&stray), b.local).await.unwrap();
+        a.wait_established(b.local).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(b.conns.lock().await.contains_key(&a.local));
+        assert!(other.conns.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wildcard_bind_completes_handshake() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = FakeTcp::bind("0.0.0.0:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let remote = SocketAddr::new("127.0.0.1".parse().unwrap(), server.local.port());
+        let waiter = {
+            let server = std::sync::Arc::new(server);
+            let s2 = server.clone();
+            tokio::spawn(async move { s2.recv_frame().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        client.connect(remote).await.unwrap();
+        client.wait_established(remote).await.unwrap();
+        client.send_frame(remote, b"wildcard").await.unwrap();
+        let (_, payload) = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, b"wildcard");
+    }
+
+    #[tokio::test]
+    async fn half_open_table_is_bounded() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = std::sync::Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let local = server.local;
+        let pump = server.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(800), async {
+                loop {
+                    let _ = pump.recv_frame().await;
+                }
+            })
+            .await;
+        });
+        for _ in 0..80 {
+            let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap();
+            let _ = client.connect(local).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(server.conns.lock().await.len() <= MAX_HALF_OPEN);
     }
 
     #[tokio::test]

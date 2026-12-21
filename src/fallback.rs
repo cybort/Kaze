@@ -1,7 +1,26 @@
 //! Transparent splice to a configured real website for unmatched probes.
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
+
+static FALLBACK_SLOTS: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+
+fn slots() -> Arc<Semaphore> {
+    FALLBACK_SLOTS
+        .get_or_init(|| Arc::new(Semaphore::new(32)))
+        .clone()
+}
+
+pub fn spawn_udp(front: Arc<UdpSocket>, peer: SocketAddr, first: Vec<u8>, dest: SocketAddr) {
+    tokio::spawn(async move {
+        let Ok(_permit) = slots().try_acquire_owned() else {
+            return;
+        };
+        let _ = splice_udp(&front, peer, &first, dest).await;
+    });
+}
 
 pub async fn splice_tcp(mut inbound: TcpStream, first: &[u8], dest: &str) -> Result<(), String> {
     let mut outbound = TcpStream::connect(dest)
@@ -37,6 +56,26 @@ pub async fn splice_udp(
         let _ = front.send_to(&buf[..n], peer).await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UdpSocket;
+
+    #[tokio::test]
+    async fn fallback_spawn_does_not_block_caller() {
+        let front = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let peer = front.local_addr().unwrap();
+        let started = std::time::Instant::now();
+        spawn_udp(
+            front,
+            peer,
+            b"probe".to_vec(),
+            "127.0.0.1:9".parse().unwrap(),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
 }
 
 pub async fn read_tcp_probe(tcp: &mut TcpStream) -> std::io::Result<Vec<u8>> {

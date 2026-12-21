@@ -523,7 +523,18 @@ async fn run_server(
 
     let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<(u64, Vec<u8>, mpsc::Sender<Vec<u8>>)>(256);
     if transport == "quic" {
-        quic::serve(&bind, cfg.psk.clone(), fallback_udp, tls_in_tx.clone())?;
+        let identity = if let (Some(c), Some(k)) = (cert.as_ref(), key.as_ref()) {
+            Some(load_identity(c, k)?)
+        } else {
+            None
+        };
+        quic::serve(
+            &bind,
+            cfg.psk.clone(),
+            identity,
+            fallback_udp,
+            tls_in_tx.clone(),
+        )?;
         eprintln!("[kaze] server QUIC listening on {bind}");
     } else if transport == "tls" || transport == "auto" || tls_bind.is_some() {
         if let (Some(c), Some(k)) = (cert.as_ref(), key.as_ref()) {
@@ -558,30 +569,35 @@ async fn run_server(
                                 return;
                             }
                             let hello = hello.unwrap();
-                            let mut tls =
-                                match tls13::server_handshake(tcp, &probe, &hello, &identity).await
-                                {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        eprintln!("[kaze] TLS accept from {peer} failed: {e}");
-                                        return;
-                                    }
-                                };
+                            let tls = match tls13::server_handshake(tcp, &probe, &hello, &identity)
+                                .await
+                            {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    eprintln!("[kaze] TLS accept from {peer} failed: {e}");
+                                    return;
+                                }
+                            };
                             eprintln!("[kaze] TLS group X25519MLKEM768 1-RTT");
                             let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
                             let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(256);
+                            let (mut rd, mut wr) = tls.split();
+                            tokio::spawn(async move {
+                                while let Some(pkt) = out_rx.recv().await {
+                                    if wr.write_frame(&pkt).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
                             tokio::spawn(async move {
                                 loop {
-                                    tokio::select! {
-                                        Some(pkt) = out_rx.recv() => {
-                                            if tls.write_frame(&pkt).await.is_err() { break; }
-                                        }
-                                        incoming = tls.read_frame() => {
-                                            match incoming {
-                                                Ok(pkt) => { if frame_tx.send(pkt).await.is_err() { break; } }
-                                                Err(_) => break,
+                                    match rd.read_frame().await {
+                                        Ok(pkt) => {
+                                            if frame_tx.send(pkt).await.is_err() {
+                                                break;
                                             }
                                         }
+                                        Err(_) => break,
                                     }
                                 }
                             });
@@ -682,7 +698,7 @@ async fn run_server(
                     if SessionHeader::unpack(pkt).is_err() {
                         if let Some(dest) = fallback_udp {
                             if let Some(sock) = udp.sockets.get(index) {
-                                let _ = kaze::fallback::splice_udp(sock, remote, pkt, dest).await;
+                                kaze::fallback::spawn_udp(sock.clone(), remote, pkt.to_vec(), dest);
                             }
                         }
                         continue;
@@ -1058,8 +1074,16 @@ async fn run_client(
     let mut tls_out_tx: Option<mpsc::Sender<Vec<u8>>> = None;
     let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<Vec<u8>>(512);
     if transport == "quic" {
-        tls_out_tx =
-            Some(quic::client(&server, &server_name, cfg.psk.clone(), tls_in_tx.clone()).await?);
+        tls_out_tx = Some(
+            quic::client(
+                &server,
+                &server_name,
+                cfg.psk.clone(),
+                ca.clone(),
+                tls_in_tx.clone(),
+            )
+            .await?,
+        );
         session.attach_carrier("tls".into(), "quic".into());
     } else if transport == "faketcp" {
         let remotes = ports::resolve(&server).await?;
@@ -1113,27 +1137,33 @@ async fn run_client(
                 Err(e) => last_err = format!("TLS TCP connect {remote}: {e}"),
             }
         }
-        let mut tls = connected.ok_or(last_err)?;
+        let tls = connected.ok_or(last_err)?;
         let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
         let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (mut rd, mut wr) = tls.split();
         tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    Some(pkt) = out_rx.recv() => {
-                        if tls.write_frame(&pkt).await.is_err() { break; }
-                    }
-                    incoming = tls.read_frame() => {
-                        match incoming {
-                            Ok(pkt) => { if frame_tx.send(pkt).await.is_err() { break; } }
-                            Err(_) => break,
-                        }
-                    }
+            while let Some(pkt) = out_rx.recv().await {
+                if wr.write_frame(&pkt).await.is_err() {
+                    break;
                 }
             }
         });
         tokio::spawn(async move {
+            loop {
+                match rd.read_frame().await {
+                    Ok(pkt) => {
+                        if frame_tx.send(pkt).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let tls_forward = tls_in_tx.clone();
+        tokio::spawn(async move {
             while let Some(pkt) = frame_rx.recv().await {
-                if tls_in_tx.send(pkt).await.is_err() {
+                if tls_forward.send(pkt).await.is_err() {
                     break;
                 }
             }
@@ -1391,11 +1421,67 @@ async fn run_client(
             _ = tick_ms_int.tick() => {
                 let now = mono_secs(origin);
                 session.tick_ms(now); if session.timed_out{return Err("session timed out".into())} retry_event(&mut session,&mut pending,now);
-                if session.handshake_complete && now - session.last_rx > 2.0 && !candidates.is_empty() {
-                    retry = retry.wrapping_add(1);
-                    let next = candidates[retry % candidates.len()].clone();
-                    session.send_datagram(b"failover", now, Some(&next));
-                    session.metrics.record_loop_trigger("path", "port_failover");
+                if session.handshake_complete && now - session.last_rx > 2.0 {
+                    if matches!(transport.as_str(), "tls" | "quic") {
+                        if let Ok(remotes) = ports::resolve(&server).await {
+                            if remotes.len() > 1 {
+                                retry = retry.wrapping_add(1);
+                                let remote = remotes[retry % remotes.len()];
+                                if transport == "quic" {
+                                    if let Ok(tx) = quic::client(
+                                        &remote.to_string(),
+                                        &server_name,
+                                        cfg.psk.clone(),
+                                        ca.clone(),
+                                        tls_in_tx.clone(),
+                                    )
+                                    .await
+                                    {
+                                        tls_out_tx = Some(tx);
+                                    }
+                                } else if let Ok(tcp) = TcpStream::connect(remote).await {
+                                    if let Ok(tls) = tls13::client_handshake(
+                                        tcp,
+                                        &cfg.psk,
+                                        &server_name,
+                                        ca.as_deref(),
+                                    )
+                                    .await
+                                    {
+                                        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
+                                        let (mut rd, mut wr) = tls.split();
+                                        let frame_tx = tls_in_tx.clone();
+                                        tokio::spawn(async move {
+                                            while let Some(pkt) = out_rx.recv().await {
+                                                if wr.write_frame(&pkt).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        });
+                                        tokio::spawn(async move {
+                                            loop {
+                                                match rd.read_frame().await {
+                                                    Ok(pkt) => {
+                                                        if frame_tx.send(pkt).await.is_err() {
+                                                            break;
+                                                        }
+                                                    }
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                        });
+                                        tls_out_tx = Some(out_tx);
+                                    }
+                                }
+                                session.metrics.record_loop_trigger("path", "port_failover");
+                            }
+                        }
+                    } else if !candidates.is_empty() {
+                        retry = retry.wrapping_add(1);
+                        let next = candidates[retry % candidates.len()].clone();
+                        session.send_datagram(b"failover", now, Some(&next));
+                        session.metrics.record_loop_trigger("path", "port_failover");
+                    }
                 }
                 drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
                 flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;

@@ -52,6 +52,14 @@ impl Ports {
     }
 }
 
+pub fn next_candidate(remotes: &[SocketAddr], attempt: usize) -> Option<SocketAddr> {
+    if remotes.is_empty() {
+        None
+    } else {
+        Some(remotes[attempt % remotes.len()])
+    }
+}
+
 pub async fn listen_tcp(bind: &str) -> Result<Vec<tokio::net::TcpListener>, String> {
     let mut listeners = Vec::new();
     for addr in resolve(bind).await? {
@@ -141,5 +149,16 @@ mod tests {
         let addresses = resolve("[::1]:65520-65535").await.unwrap();
         assert_eq!(addresses.len(), 16);
         assert_eq!(addresses[15].port(), 65535);
+    }
+
+    #[test]
+    fn failover_rotates_across_the_port_range() {
+        let remotes = vec![
+            "127.0.0.1:9000".parse().unwrap(),
+            "127.0.0.1:9001".parse().unwrap(),
+        ];
+        assert_eq!(next_candidate(&remotes, 0).unwrap().port(), 9000);
+        assert_eq!(next_candidate(&remotes, 1).unwrap().port(), 9001);
+        assert_eq!(next_candidate(&remotes, 2).unwrap().port(), 9000);
     }
 }

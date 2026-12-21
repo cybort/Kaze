@@ -13,6 +13,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 type HmacSha256 = Hmac<Sha256>;
 
+#[derive(Clone)]
 pub struct Identity {
     pub certs: Vec<Vec<u8>>,
     pub key_pkcs8_or_pkcs1: Vec<u8>,
@@ -28,6 +29,21 @@ pub struct TlsStream {
     read_seq: u64,
     write_seq: u64,
     buf: Vec<u8>,
+}
+
+pub struct TlsReader {
+    tcp: tokio::net::tcp::OwnedReadHalf,
+    key: LessSafeKey,
+    iv: [u8; 12],
+    seq: u64,
+    buf: Vec<u8>,
+}
+
+pub struct TlsWriter {
+    tcp: tokio::net::tcp::OwnedWriteHalf,
+    key: LessSafeKey,
+    iv: [u8; 12],
+    seq: u64,
 }
 
 impl TlsStream {
@@ -67,6 +83,25 @@ impl TlsStream {
         Ok(())
     }
 
+    pub fn split(self) -> (TlsReader, TlsWriter) {
+        let (rd, wr) = self.tcp.into_split();
+        (
+            TlsReader {
+                tcp: rd,
+                key: self.read_key,
+                iv: self.read_iv,
+                seq: self.read_seq,
+                buf: self.buf,
+            },
+            TlsWriter {
+                tcp: wr,
+                key: self.write_key,
+                iv: self.write_iv,
+                seq: self.write_seq,
+            },
+        )
+    }
+
     async fn read_app_record(&mut self) -> io::Result<Vec<u8>> {
         loop {
             let (typ, body) = read_record(&mut self.tcp).await?;
@@ -86,6 +121,77 @@ impl TlsStream {
             }
         }
     }
+}
+
+impl TlsWriter {
+    pub async fn write_frame(&mut self, payload: &[u8]) -> io::Result<()> {
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(payload);
+        let rec = seal_record(&self.key, &self.iv, self.seq, 0x17, &frame)?;
+        self.seq += 1;
+        self.tcp.write_all(&rec).await
+    }
+}
+
+impl TlsReader {
+    pub async fn read_frame(&mut self) -> io::Result<Vec<u8>> {
+        let mut len_buf = [0u8; 2];
+        self.read_exact_app(&mut len_buf).await?;
+        let n = u16::from_be_bytes(len_buf) as usize;
+        let mut pkt = vec![0u8; n];
+        self.read_exact_app(&mut pkt).await?;
+        Ok(pkt)
+    }
+
+    async fn read_exact_app(&mut self, out: &mut [u8]) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < out.len() {
+            if self.buf.is_empty() {
+                self.buf = self.read_app_record().await?;
+            }
+            let n = (out.len() - filled).min(self.buf.len());
+            out[filled..filled + n].copy_from_slice(&self.buf[..n]);
+            self.buf.drain(..n);
+            filled += n;
+        }
+        Ok(())
+    }
+
+    async fn read_app_record(&mut self) -> io::Result<Vec<u8>> {
+        loop {
+            let (typ, body) = read_record_half(&mut self.tcp).await?;
+            if typ == 0x14 {
+                continue;
+            }
+            if typ != 0x17 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected app data",
+                ));
+            }
+            let plain = open_record(&self.key, &self.iv, self.seq, 0x17, &body)?;
+            self.seq += 1;
+            if plain.last() == Some(&0x17) {
+                return Ok(plain[..plain.len() - 1].to_vec());
+            }
+        }
+    }
+}
+
+async fn read_record_half(tcp: &mut tokio::net::tcp::OwnedReadHalf) -> io::Result<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 5];
+    tcp.read_exact(&mut hdr).await?;
+    let n = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    if n > 18432 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "record too large",
+        ));
+    }
+    let mut body = vec![0u8; n];
+    tcp.read_exact(&mut body).await?;
+    Ok((hdr[0], body))
 }
 
 fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
@@ -300,6 +406,35 @@ fn certificate_msg(certs: &[Vec<u8>]) -> Vec<u8> {
     handshake_msg(11, &body)
 }
 
+pub fn sign_bytes(identity: &Identity, msg: &[u8]) -> Result<Vec<u8>, String> {
+    let key = if identity.pkcs1 {
+        aws_lc_rs::rsa::KeyPair::from_der(&identity.key_pkcs8_or_pkcs1).map_err(|_| "rsa pkcs1")?
+    } else {
+        aws_lc_rs::rsa::KeyPair::from_pkcs8(&identity.key_pkcs8_or_pkcs1)
+            .map_err(|_| "rsa pkcs8")?
+    };
+    let mut sig = vec![0u8; key.public_modulus_len()];
+    key.sign(
+        &aws_lc_rs::signature::RSA_PSS_SHA256,
+        &aws_lc_rs::rand::SystemRandom::new(),
+        msg,
+        &mut sig,
+    )
+    .map_err(|_| "sign")?;
+    Ok(sig)
+}
+
+pub fn verify_signed_cert(cert: &[u8], msg: &[u8], sig: &[u8]) -> Result<(), String> {
+    let ee_der = CertificateDer::from(cert);
+    let ee = webpki::EndEntityCert::try_from(&ee_der).map_err(|e| format!("cert: {e}"))?;
+    ee.verify_signature(
+        webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        msg,
+        sig,
+    )
+    .map_err(|e| format!("signature: {e}"))
+}
+
 fn sign_cert_verify(identity: &Identity, transcript: &[u8]) -> Result<Vec<u8>, String> {
     let mut msg = vec![0x20; 64];
     msg.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
@@ -373,7 +508,12 @@ pub fn load_server_identity(
     load_identity(cert_path, key_path)
 }
 
-fn verify_server_cert(cert: &[u8], ca_pem: &std::path::Path, name: &str) -> Result<(), String> {
+pub fn verify_server_cert(
+    cert: &[u8],
+    intermediates: &[Vec<u8>],
+    ca_pem: &std::path::Path,
+    name: &str,
+) -> Result<(), String> {
     let mut roots = Vec::new();
     let f = std::fs::File::open(ca_pem).map_err(|e| e.to_string())?;
     let mut reader = std::io::BufReader::new(f);
@@ -387,10 +527,14 @@ fn verify_server_cert(cert: &[u8], ca_pem: &std::path::Path, name: &str) -> Resu
     }
     let ee_der = CertificateDer::from(cert);
     let ee = webpki::EndEntityCert::try_from(&ee_der).map_err(|e| format!("cert: {e}"))?;
+    let inter_ders: Vec<CertificateDer<'_>> = intermediates
+        .iter()
+        .map(|c| CertificateDer::from(c.as_slice()))
+        .collect();
     ee.verify_for_usage(
         webpki::ALL_VERIFICATION_ALGS,
         &roots,
-        &[],
+        &inter_ders,
         UnixTime::now(),
         webpki::KeyUsage::server_auth(),
         None,
@@ -430,7 +574,10 @@ fn parse_server_hello(hs: &[u8]) -> Result<Vec<u8>, String> {
         let data = exts.get(i..i + n).ok_or("bad server ext")?;
         if kind == 51 && data.len() >= 4 {
             let glen = u16::from_be_bytes([data[2], data[3]]) as usize;
-            return Ok(data[4..4 + glen].to_vec());
+            return data
+                .get(4..4 + glen)
+                .map(|s| s.to_vec())
+                .ok_or_else(|| "short server key share".into());
         }
         i += n;
     }
@@ -451,21 +598,56 @@ fn split_handshake(buf: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     Ok(out)
 }
 
-fn first_cert(msg: &[u8]) -> Result<Vec<u8>, String> {
+fn cert_chain(msg: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     if msg.len() < 8 || msg[0] != 11 {
         return Err("not certificate".into());
     }
     let mut i = 4 + 1;
     let list = ((msg[i] as usize) << 16) | ((msg[i + 1] as usize) << 8) | msg[i + 2] as usize;
     i += 3;
-    if i + 3 > msg.len() || list < 3 {
+    let end = i.checked_add(list).ok_or("certificate list overflow")?;
+    if end > msg.len() || list < 3 {
         return Err("empty certificate list".into());
     }
-    let n = ((msg[i] as usize) << 16) | ((msg[i + 1] as usize) << 8) | msg[i + 2] as usize;
-    i += 3;
-    msg.get(i..i + n)
-        .map(|c| c.to_vec())
-        .ok_or_else(|| "short certificate".into())
+    let mut certs = Vec::new();
+    while i + 3 <= end {
+        let n = ((msg[i] as usize) << 16) | ((msg[i + 1] as usize) << 8) | msg[i + 2] as usize;
+        i += 3;
+        let cert = msg.get(i..i + n).ok_or("short certificate")?.to_vec();
+        i += n;
+        if i + 2 > end {
+            return Err("short certificate extensions".into());
+        }
+        let ext = u16::from_be_bytes([msg[i], msg[i + 1]]) as usize;
+        i += 2 + ext;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
+        return Err("empty certificate list".into());
+    }
+    Ok(certs)
+}
+
+fn verify_certificate_verify(cert: &[u8], transcript: &[u8], msg: &[u8]) -> Result<(), String> {
+    if msg.len() < 8 || msg[0] != 15 {
+        return Err("missing CertificateVerify".into());
+    }
+    let scheme = u16::from_be_bytes([msg[4], msg[5]]);
+    let n = u16::from_be_bytes([msg[6], msg[7]]) as usize;
+    let sig = msg.get(8..8 + n).ok_or("short CertificateVerify")?;
+    let mut signed = vec![0x20; 64];
+    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
+    signed.extend_from_slice(&Sha256::digest(transcript));
+    let ee_der = CertificateDer::from(cert);
+    let ee = webpki::EndEntityCert::try_from(&ee_der).map_err(|e| format!("cert: {e}"))?;
+    let alg = match scheme {
+        0x0804 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA256_LEGACY_KEY,
+        0x0805 => webpki::aws_lc_rs::RSA_PSS_2048_8192_SHA384_LEGACY_KEY,
+        0x0403 => webpki::aws_lc_rs::ECDSA_P256_SHA256,
+        _ => return Err("unsupported CertificateVerify scheme".into()),
+    };
+    ee.verify_signature(alg, &signed, sig)
+        .map_err(|e| format!("CertificateVerify: {e}"))
 }
 
 pub async fn server_handshake(
@@ -608,16 +790,22 @@ pub async fn client_handshake(
         };
     };
     let msgs = split_handshake(&flight)?;
-    let mut saw_cert = None;
+    let mut saw_certs = None;
+    let mut saw_cv = None;
     let mut finished = None;
     let mut before_fin = transcript.clone();
+    let mut before_cv = transcript.clone();
     for msg in &msgs {
         if msg[0] == 20 {
             finished = Some(msg.clone());
             break;
         }
         if msg[0] == 11 {
-            saw_cert = Some(first_cert(msg)?);
+            saw_certs = Some(cert_chain(msg)?);
+        }
+        if msg[0] == 15 {
+            saw_cv = Some(msg.clone());
+            before_cv = before_fin.clone();
         }
         before_fin.extend_from_slice(msg);
     }
@@ -625,8 +813,11 @@ pub async fn client_handshake(
     if !verify_finished(&s_hs, &before_fin, &finished) {
         return Err("server Finished mismatch".into());
     }
-    if let (Some(ca), Some(cert)) = (ca, saw_cert.as_ref()) {
-        verify_server_cert(cert, ca, server_name)?;
+    let certs = saw_certs.ok_or("missing server certificate")?;
+    let cv = saw_cv.ok_or("missing CertificateVerify")?;
+    verify_certificate_verify(&certs[0], &before_cv, &cv)?;
+    if let Some(ca) = ca {
+        verify_server_cert(&certs[0], &certs[1..], ca, server_name)?;
     }
     transcript = before_fin;
     transcript.extend_from_slice(&finished);
@@ -763,5 +954,93 @@ mod tests {
         tls.write_frame(b"ping").await.unwrap();
         assert_eq!(tls.read_frame().await.unwrap(), b"ping");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn malformed_server_hello_key_share_is_rejected() {
+        let mut hs = vec![2, 0, 0, 40];
+        hs.extend_from_slice(&[0x03, 0x03]);
+        hs.extend_from_slice(&[0u8; 32]);
+        hs.push(0);
+        hs.extend_from_slice(&[0x13, 0x01, 0]);
+        hs.extend_from_slice(&[0, 8]);
+        hs.extend_from_slice(&[0, 51, 0, 4, 0x11, 0xec, 0, 40]);
+        assert!(parse_server_hello(&hs).is_err());
+    }
+
+    #[test]
+    fn certificate_chain_keeps_intermediates() {
+        let leaf = vec![1, 2, 3];
+        let mid = vec![4, 5];
+        let mut list = Vec::new();
+        for cert in [&leaf, &mid] {
+            list.push(0);
+            list.push(0);
+            list.push(cert.len() as u8);
+            list.extend_from_slice(cert);
+            list.extend_from_slice(&[0, 0]);
+        }
+        let mut msg = vec![11, 0, 0, (list.len() + 4) as u8, 0];
+        msg.push(0);
+        msg.push(0);
+        msg.push(list.len() as u8);
+        msg.extend_from_slice(&list);
+        let chain = cert_chain(&msg).unwrap();
+        assert_eq!(chain, vec![leaf, mid]);
+    }
+
+    #[tokio::test]
+    async fn split_read_survives_concurrent_write() {
+        let dir = std::env::temp_dir().join(format!("kaze-tls-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        make_certs(&dir);
+        let identity = load_server_identity(&dir.join("cert.pem"), &dir.join("key.pem")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let psk = vec![8u8; 32];
+        let server = tokio::spawn({
+            let psk = psk.clone();
+            async move {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let (rec, hello) = read_client_hello(&mut tcp).await.unwrap();
+                assert!(peek_is_kaze(&psk, &hello));
+                let tls = server_handshake(tcp, &rec, &hello, &identity)
+                    .await
+                    .unwrap();
+                let (mut rd, mut wr) = tls.split();
+                let frame = rd.read_frame().await.unwrap();
+                wr.write_frame(&frame).await.unwrap();
+                let second = rd.read_frame().await.unwrap();
+                wr.write_frame(&second).await.unwrap();
+            }
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let tls = client_handshake(tcp, &psk, "localhost", Some(&dir.join("ca.pem")))
+            .await
+            .unwrap();
+        let (mut rd, mut wr) = tls.split();
+        wr.write_frame(b"one").await.unwrap();
+        wr.write_frame(b"two").await.unwrap();
+        assert_eq!(rd.read_frame().await.unwrap(), b"one");
+        assert_eq!(rd.read_frame().await.unwrap(), b"two");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_rejects_handshake_without_certificate_verify() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = tcp.read(&mut buf).await;
+            let _ = tcp
+                .write_all(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x02, 0, 0, 0])
+                .await;
+        });
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        assert!(client_handshake(tcp, &[1u8; 32], "localhost", None)
+            .await
+            .is_err());
     }
 }
