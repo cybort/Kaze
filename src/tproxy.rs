@@ -77,41 +77,13 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn local_unicast_ips() -> Vec<IpAddr> {
-    let mut ips = Vec::new();
-    #[cfg(unix)]
-    unsafe {
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifap) == 0 {
-            let mut cur = ifap;
-            while !cur.is_null() {
-                let ifa = &*cur;
-                if !ifa.ifa_addr.is_null() {
-                    let family = i32::from((*ifa.ifa_addr).sa_family);
-                    if family == libc::AF_INET {
-                        let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                        ips.push(IpAddr::V4(Ipv4Addr::from(
-                            addr.sin_addr.s_addr.to_ne_bytes(),
-                        )));
-                    } else if family == libc::AF_INET6 {
-                        let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                        ips.push(IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr)));
-                    }
-                }
-                cur = ifa.ifa_next;
-            }
-            libc::freeifaddrs(ifap);
-        }
-    }
-    ips
-}
-
 fn is_local_ip(ip: IpAddr) -> bool {
     let ip = canonical_ip(ip);
-    ip.is_loopback()
-        || local_unicast_ips()
-            .into_iter()
-            .any(|local| canonical_ip(local) == ip)
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    // Binding succeeds only when the address is assigned to a local interface.
+    std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
 /// Detect whether `orig_dst` points back to the transparent proxy's own listener,
