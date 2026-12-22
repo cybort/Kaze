@@ -450,3 +450,332 @@ fn vector_backend_is_reported() {
     let name = kaze::vector::backend();
     assert!(matches!(name, "avx512bw" | "avx2" | "neon" | "scalar"));
 }
+
+#[test]
+fn cli_no_stream_rejects_tcp_listeners_and_partial_socks5_auth() {
+    use std::process::Command;
+
+    let exe = env!("CARGO_BIN_EXE_kaze");
+    let psk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    // Client --no-stream / -stream=false / KAZE_STREAM=0 with TCP listeners must fail fast.
+    for extra in [
+        vec!["--no-stream", "--listen", "127.0.0.1:0"],
+        vec!["-no-stream", "--socks5", "127.0.0.1:0"],
+        vec!["-stream=false", "--tproxy", "127.0.0.1:0"],
+        vec!["--stream=false", "--redir", "127.0.0.1:0"],
+    ] {
+        let out = Command::new(exe)
+            .env("KAZE_PSK", psk)
+            .args(["client", "--server", "127.0.0.1:9"])
+            .args(&extra)
+            .output()
+            .expect("spawn kaze client");
+        assert!(!out.status.success(), "expected failure for {extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--stream"),
+            "expected --stream hint for {extra:?}, got: {stderr}"
+        );
+    }
+
+    let env_out = Command::new(exe)
+        .env("KAZE_PSK", psk)
+        .env("KAZE_STREAM", "0")
+        .args([
+            "client",
+            "--server",
+            "127.0.0.1:9",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .output()
+        .expect("spawn kaze client with KAZE_STREAM=0");
+    assert!(!env_out.status.success());
+    assert!(String::from_utf8_lossy(&env_out.stderr).contains("--stream"));
+
+    // Half-configured SOCKS5 credentials must fail fast without silent downgrade.
+    for extra in [
+        vec!["--socks5", "127.0.0.1:0", "--socks5-user", "alice"],
+        vec!["--socks5", "127.0.0.1:0", "--socks5-pass", "secret"],
+    ] {
+        let out = Command::new(exe)
+            .env("KAZE_PSK", psk)
+            .args(["client", "--server", "127.0.0.1:9"])
+            .args(&extra)
+            .output()
+            .expect("spawn kaze client");
+        assert!(!out.status.success(), "expected failure for {extra:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--socks5-user") && stderr.contains("--socks5-pass"),
+            "expected auth hint for {extra:?}, got: {stderr}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_does_not_panic_on_non_utf8_cert_path() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::Command;
+
+    let exe = env!("CARGO_BIN_EXE_kaze");
+    let path = OsString::from_vec(b"/tmp/kaze-missing-cert-\xff.pem".to_vec());
+    let out = Command::new(exe)
+        .env(
+            "KAZE_PSK",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .arg("server")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--cert")
+        .arg(&path)
+        .arg("--key")
+        .arg(&path)
+        .output()
+        .expect("spawn kaze server with non-utf8 cert path");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "non-UTF-8 --cert path must not panic: {stderr}"
+    );
+    assert!(
+        out.status.code().is_some(),
+        "non-UTF-8 --cert path must exit normally: {:?}",
+        out.status
+    );
+}
+
+#[test]
+fn e2e_socks5_rfc1929_auth_and_server_no_stream_rejection() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream, UdpSocket};
+    use std::process::{Child, Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn free_udp_addr() -> String {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().to_string()
+    }
+    fn free_tcp_addr() -> String {
+        let s = TcpListener::bind("127.0.0.1:0").unwrap();
+        s.local_addr().unwrap().to_string()
+    }
+    fn connect_retry(addr: &str) -> TcpStream {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match TcpStream::connect(addr) {
+                Ok(s) => {
+                    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                    return s;
+                }
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("failed to connect to {addr}: {e}"),
+            }
+        }
+    }
+
+    // Start local echo target
+    let echo_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_port = echo_listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut s, _)) = echo_listener.accept() {
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if s.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let exe = env!("CARGO_BIN_EXE_kaze");
+    let psk = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    // Part 1: RFC 1929 authenticated SOCKS5 end-to-end
+    {
+        let srv_addr = free_udp_addr();
+        let socks_addr = free_tcp_addr();
+
+        let _srv = ChildGuard(
+            Command::new(exe)
+                .env("KAZE_PSK", psk)
+                .args(["server", "--bind", &srv_addr, "--allow-dial"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let _cli = ChildGuard(
+            Command::new(exe)
+                .env("KAZE_PSK", psk)
+                .args([
+                    "client",
+                    "--server",
+                    &srv_addr,
+                    "--paths",
+                    "1",
+                    "--socks5",
+                    &socks_addr,
+                    "--socks5-user",
+                    "alice",
+                    "--socks5-pass",
+                    "s3cr3t",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+
+        // 1a. No-auth client must be rejected with [0x05, 0xFF]
+        {
+            let mut s = connect_retry(&socks_addr);
+            s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+            let mut reply = [0u8; 2];
+            s.read_exact(&mut reply).unwrap();
+            assert_eq!(reply, [0x05, 0xFF]);
+        }
+
+        // 1b. Wrong password must be rejected with [0x01, 0x01]
+        {
+            let mut s = connect_retry(&socks_addr);
+            s.write_all(&[0x05, 0x01, 0x02]).unwrap();
+            let mut m = [0u8; 2];
+            s.read_exact(&mut m).unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+            let mut sub = vec![0x01, 5];
+            sub.extend_from_slice(b"alice");
+            sub.push(5);
+            sub.extend_from_slice(b"wrong");
+            s.write_all(&sub).unwrap();
+            let mut ar = [0u8; 2];
+            s.read_exact(&mut ar).unwrap();
+            assert_eq!(ar, [0x01, 0x01]);
+        }
+
+        // 1c. Valid credentials must complete CONNECT and relay payload + half-close
+        {
+            let mut s = connect_retry(&socks_addr);
+            s.write_all(&[0x05, 0x02, 0x00, 0x02]).unwrap();
+            let mut m = [0u8; 2];
+            s.read_exact(&mut m).unwrap();
+            assert_eq!(m, [0x05, 0x02]);
+
+            let mut sub = vec![0x01, 5];
+            sub.extend_from_slice(b"alice");
+            sub.push(6);
+            sub.extend_from_slice(b"s3cr3t");
+            s.write_all(&sub).unwrap();
+            let mut ar = [0u8; 2];
+            s.read_exact(&mut ar).unwrap();
+            assert_eq!(ar, [0x01, 0x00]);
+
+            let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+            req.extend_from_slice(&echo_port.to_be_bytes());
+            s.write_all(&req).unwrap();
+            let mut rep = [0u8; 10];
+            s.read_exact(&mut rep).unwrap();
+            assert_eq!(rep[0], 0x05);
+            assert_eq!(rep[1], 0x00);
+
+            let payload = b"hello authenticated socks5 over kaze!";
+            s.write_all(payload).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut got = Vec::new();
+            s.read_to_end(&mut got).unwrap();
+            assert_eq!(got, payload);
+        }
+    }
+
+    // Part 2: Server --no-stream rejects DIAL while allowing datagram --bench
+    {
+        let srv_addr = free_udp_addr();
+        let socks_addr = free_tcp_addr();
+
+        let _srv = ChildGuard(
+            Command::new(exe)
+                .env("KAZE_PSK", psk)
+                .args(["server", "--bind", &srv_addr, "--allow-dial", "--no-stream"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let _cli = ChildGuard(
+            Command::new(exe)
+                .env("KAZE_PSK", psk)
+                .args([
+                    "client",
+                    "--server",
+                    &srv_addr,
+                    "--paths",
+                    "1",
+                    "--socks5",
+                    &socks_addr,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+
+        let mut s = connect_retry(&socks_addr);
+        s.write_all(&[0x05, 0x01, 0x00]).unwrap();
+        let mut m = [0u8; 2];
+        s.read_exact(&mut m).unwrap();
+        assert_eq!(m, [0x05, 0x00]);
+        let mut req = vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1];
+        req.extend_from_slice(&echo_port.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).unwrap();
+        assert_eq!(
+            rep[1], 0x02,
+            "server --no-stream must reject DIAL with status 2"
+        );
+
+        // Datagram --bench still succeeds on the --no-stream server
+        let bench_out = Command::new(exe)
+            .env("KAZE_PSK", psk)
+            .args([
+                "client",
+                "--server",
+                &srv_addr,
+                "--no-stream",
+                "--bench",
+                "--seconds",
+                "1",
+                "--mbps",
+                "2",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            bench_out.status.success(),
+            "datagram bench failed on --no-stream server: {}",
+            String::from_utf8_lossy(&bench_out.stderr)
+        );
+    }
+}

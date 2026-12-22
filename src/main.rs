@@ -3,7 +3,8 @@
 use kaze::ports;
 use kaze::quic;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::ffi::OsString;
+use std::net::{Shutdown, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +19,7 @@ use kaze::config::{FecHarqConfig, KazeConfig};
 use kaze::control::PathMemoryStore;
 use kaze::session::KazeSession;
 use kaze::socks5;
+use kaze::tproxy;
 use kaze::tun::TunDevice;
 use kaze::wire::{cap, MsgType, SessionHeader};
 
@@ -67,9 +69,15 @@ enum Command {
         /// Fixed TCP forwarding target (host:port) for `OPEN` streams (Python interop)
         #[arg(long)]
         target: Option<String>,
-        /// Allow dynamic SOCKS5 `DIAL<host:port>` targets on server
+        /// Allow dynamic SOCKS5/transparent `DIAL<host:port>` targets on server
         #[arg(long, default_value_t = false)]
         allow_dial: bool,
+        /// Enable stream TCP termination & dial mode (default: true; also -stream, --stream=true|false, KAZE_STREAM)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool_flag, overrides_with = "no_stream")]
+        stream: Option<bool>,
+        /// Disable stream TCP termination & dial mode (alias for --stream=false; also -no-stream)
+        #[arg(long, default_value_t = false, overrides_with = "stream")]
+        no_stream: bool,
         /// Linux TUN interface name (e.g. kaze0) for L3 datagram bridging
         #[arg(long)]
         tun: Option<String>,
@@ -121,6 +129,24 @@ enum Command {
         /// Local RFC 1928 SOCKS5 proxy listen address (e.g. 127.0.0.1:1080) -> sends `DIAL`
         #[arg(long)]
         socks5: Option<String>,
+        /// RFC 1929 SOCKS5 username (requires --socks5-pass; defaults to KAZE_SOCKS5_USER)
+        #[arg(long)]
+        socks5_user: Option<String>,
+        /// RFC 1929 SOCKS5 password (requires --socks5-user; defaults to KAZE_SOCKS5_PASS)
+        #[arg(long)]
+        socks5_pass: Option<String>,
+        /// Linux TPROXY transparent TCP listen address (defaults to KAZE_TPROXY) -> sends `DIAL`
+        #[arg(long)]
+        tproxy: Option<String>,
+        /// Linux REDIRECT (SO_ORIGINAL_DST) transparent TCP listen address (defaults to KAZE_REDIR) -> sends `DIAL`
+        #[arg(long)]
+        redir: Option<String>,
+        /// Enable stream TCP termination & dial mode (default: true; also -stream, --stream=true|false, KAZE_STREAM)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool_flag, overrides_with = "no_stream")]
+        stream: Option<bool>,
+        /// Disable stream TCP termination & dial mode (alias for --stream=false; also -no-stream)
+        #[arg(long, default_value_t = false, overrides_with = "stream")]
+        no_stream: bool,
         /// Linux TUN interface name (e.g. kaze0)
         #[arg(long)]
         tun: Option<String>,
@@ -175,6 +201,74 @@ enum Command {
 // ---------------------------------------------------------------------------
 // Helpers: PSK, Time, Framing, TLS, Metrics HTTP Server
 // ---------------------------------------------------------------------------
+
+fn parse_bool_flag(raw: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "invalid boolean value '{raw}' (expected true/false/1/0/yes/no/on/off)"
+        )),
+    }
+}
+
+fn normalize_cli_args<I, S>(args: I) -> Vec<OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut out = Vec::new();
+    let mut passthrough = false;
+    for arg in args {
+        let s = arg.into();
+        if passthrough {
+            out.push(s);
+            continue;
+        }
+        if s == "--" {
+            passthrough = true;
+            out.push(s);
+        } else if let Some(text) = s.to_str() {
+            if text == "-stream" || text == "-no-stream" || text.starts_with("-stream=") {
+                out.push(format!("-{text}").into());
+            } else {
+                out.push(s);
+            }
+        } else {
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn resolve_stream_flag(
+    cli_stream: Option<bool>,
+    no_stream: bool,
+    env_val: Option<&str>,
+) -> Result<bool, String> {
+    if no_stream {
+        Ok(false)
+    } else if let Some(v) = cli_stream {
+        Ok(v)
+    } else if let Some(raw) = env_val {
+        parse_bool_flag(raw).map_err(|e| format!("invalid KAZE_STREAM: {e}"))
+    } else {
+        Ok(true)
+    }
+}
+
+fn resolve_socks5_auth(
+    cli_user: Option<String>,
+    cli_pass: Option<String>,
+) -> Result<socks5::Socks5Auth, String> {
+    let user = cli_user.or_else(|| std::env::var("KAZE_SOCKS5_USER").ok());
+    let pass = cli_pass.or_else(|| std::env::var("KAZE_SOCKS5_PASS").ok());
+    socks5::Socks5Auth::from_credentials(user, pass)
+}
+
+fn resolve_opt_env(cli: Option<String>, env_key: &str) -> Option<String> {
+    cli.or_else(|| std::env::var(env_key).ok().filter(|v| !v.trim().is_empty()))
+}
 
 fn resolve_profile_arg(
     cli_profile: Option<String>,
@@ -346,7 +440,16 @@ fn socks_reply(status: u8) -> Vec<u8> {
 struct ActiveStream {
     decoder: StreamFrameDecoder,
     opened: bool,
+    strip_dial_reply: bool,
     tx_to_tcp: Option<mpsc::Sender<Vec<u8>>>,
+    abort_tcp: Option<std::net::TcpStream>,
+}
+
+fn abort_local_tcp(entry: &mut ActiveStream) {
+    if let Some(sock) = entry.abort_tcp.take() {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    entry.tx_to_tcp.take();
 }
 
 fn spawn_tcp_bridge(
@@ -354,8 +457,19 @@ fn spawn_tcp_bridge(
     tcp: TcpStream,
     mut rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
     tx_to_tunnel: mpsc::Sender<StreamEvent>,
-) {
+) -> Option<std::net::TcpStream> {
     let _ = tcp.set_nodelay(true);
+    let (tcp, abort) = match tcp.into_std() {
+        Ok(std_tcp) => {
+            let _ = std_tcp.set_nonblocking(true);
+            let abort = std_tcp.try_clone().ok();
+            match TcpStream::from_std(std_tcp) {
+                Ok(tcp) => (tcp, abort),
+                Err(_) => return None,
+            }
+        }
+        Err(_) => return None,
+    };
     let (mut rd, mut wr) = tcp.into_split();
 
     tokio::spawn(async move {
@@ -393,6 +507,7 @@ fn spawn_tcp_bridge(
             }
         }
     });
+    abort
 }
 
 // ---------------------------------------------------------------------------
@@ -460,6 +575,7 @@ async fn run_server(
     psk: Vec<u8>,
     target: Option<String>,
     allow_dial: bool,
+    stream_enabled: bool,
     tun_name: Option<String>,
     tun_cidr: Option<String>,
     tun_mtu: usize,
@@ -684,7 +800,7 @@ async fn run_server(
                         if !st.session.carriers.contains_key(&fake_id){st.session.attach_carrier(fake_id.clone(),"faketcp".into());}
                         st.path_addrs.insert(fake_id.clone(), (0, peer));
                         if st.session.on_packet(pkt,&fake_id,now){
-                            flush_server_session(st,&udp,&server_fakes,tun.as_deref(),target.as_deref(),allow_dial,now).await;
+                            flush_server_session(st,&udp,&server_fakes,tun.as_deref(),target.as_deref(),allow_dial,stream_enabled,now).await;
                         }
                     }
                 }
@@ -697,7 +813,7 @@ async fn run_server(
                         if !st.session.handshake_complete {continue;}
                         if !st.session.carriers.contains_key(&side_id){st.session.attach_carrier(side_id.clone(),"faketcp".into());}
                         if st.session.on_packet(pkt,&side_id,now){
-                            flush_server_session(st,&udp,&server_fakes,tun.as_deref(),target.as_deref(),allow_dial,now).await;
+                            flush_server_session(st,&udp,&server_fakes,tun.as_deref(),target.as_deref(),allow_dial,stream_enabled,now).await;
                         }
                     }
                 }
@@ -760,7 +876,7 @@ async fn run_server(
                                 }
                                 continue;
                             }
-                            flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                            flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now).await;
                         }
                     }
                 }
@@ -796,7 +912,7 @@ async fn run_server(
                             st.session.attach_carrier("tls".into(), if transport=="quic"{"quic"}else{"tcp_tls"}.into());
                         }
                         if !st.session.on_packet(&pkt, "tls", now){continue;} st.tls_tx=Some(out_tx);
-                        flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                        flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now).await;
                     }
                 }
             }
@@ -805,7 +921,7 @@ async fn run_server(
                 for st in sessions.values_mut() {
                     if st.session.handshake_complete {
                         st.session.send_datagram(&ip_pkt, now, None);
-                        flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                        flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now).await;
                     }
                 }
             }
@@ -817,7 +933,7 @@ async fn run_server(
                         st.pending=Some(ev);
                     }
                     st.session.tick_ms(now);
-                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now).await;
                 }
             }
             _ = tick_sec_int.tick() => {
@@ -825,7 +941,7 @@ async fn run_server(
                 let mut combined_prom = String::new();
                 for st in sessions.values_mut() {
                     st.session.tick_sec(now);
-                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now).await;
                     combined_prom = st.session.metrics.prometheus_text();
                 }
                 if !combined_prom.is_empty() {
@@ -850,7 +966,7 @@ async fn run_server(
                 let now = mono_secs(origin);
                 for st in sessions.values_mut() {
                     let _ = st.session.tick_10sec(now, false);
-                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, now).await;
+                    flush_server_session(st, &udp, &server_fakes, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now).await;
                 }
             }
             _ = tokio::signal::ctrl_c() => {
@@ -862,6 +978,7 @@ async fn run_server(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn flush_server_session(
     st: &mut ServerSessionState,
     udp: &ports::Ports,
@@ -869,6 +986,7 @@ async fn flush_server_session(
     tun: Option<&TunDevice>,
     fixed_target: Option<&str>,
     allow_dial: bool,
+    stream_enabled: bool,
     now: f64,
 ) {
     while let Some(dgram) = st.session.delivered_datagrams.pop_front() {
@@ -893,17 +1011,31 @@ async fn flush_server_session(
         let entry = st.streams.entry(sid).or_insert_with(|| ActiveStream {
             decoder: StreamFrameDecoder::default(),
             opened: false,
+            strip_dial_reply: false,
             tx_to_tcp: None,
+            abort_tcp: None,
         });
         entry.decoder.push(&bytes);
         while let Some(frame) = entry.decoder.next_frame() {
             if !entry.opened {
                 entry.opened = true;
                 let dial = frame.starts_with(b"DIAL");
+                if !stream_enabled {
+                    eprintln!("[kaze] stream {sid} rejected: --stream is disabled");
+                    if dial {
+                        let _ = st
+                            .stream_ev_tx
+                            .try_send(StreamEvent::Data(sid, socks_reply(2)));
+                    }
+                    let _ = st.stream_ev_tx.try_send(StreamEvent::Closed(sid));
+                    continue;
+                }
                 let dest = if frame == b"OPEN" {
                     fixed_target.map(|s| s.to_string())
                 } else if allow_dial && frame.starts_with(b"DIAL") {
-                    String::from_utf8(frame[4..].to_vec()).ok()
+                    std::str::from_utf8(&frame[4..])
+                        .ok()
+                        .and_then(|s| tproxy::parse_dial_target(s).ok())
                 } else {
                     None
                 };
@@ -979,6 +1111,7 @@ async fn flush_server_session(
 struct ClientIncomingTcp {
     stream_id: u32,
     init_cmd: Vec<u8>,
+    strip_dial_reply: bool,
     tcp: TcpStream,
 }
 
@@ -991,6 +1124,10 @@ async fn run_client(
     psk: Vec<u8>,
     listen: Option<String>,
     socks5_bind: Option<String>,
+    socks5_auth: socks5::Socks5Auth,
+    tproxy_bind: Option<String>,
+    redir_bind: Option<String>,
+    stream_enabled: bool,
     tun_name: Option<String>,
     tun_cidr: Option<String>,
     tun_mtu: usize,
@@ -1008,6 +1145,17 @@ async fn run_client(
     bench_size: usize,
     bench_mbps: f64,
 ) -> Result<(), String> {
+    if !stream_enabled
+        && (listen.is_some()
+            || socks5_bind.is_some()
+            || tproxy_bind.is_some()
+            || redir_bind.is_some())
+    {
+        return Err(
+            "TCP stream listeners (--listen, --socks5, --tproxy, --redir) require --stream to be enabled"
+                .into(),
+        );
+    }
     let origin = Instant::now();
     let mut cfg = build_config(psk, tier, max_mbps)?;
     let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<(String, Vec<u8>)>(512);
@@ -1313,6 +1461,7 @@ async fn run_client(
                     .send(ClientIncomingTcp {
                         stream_id: sid,
                         init_cmd: b"OPEN".to_vec(),
+                        strip_dial_reply: false,
                         tcp,
                     })
                     .await
@@ -1328,15 +1477,21 @@ async fn run_client(
         let listener = TcpListener::bind(&saddr)
             .await
             .map_err(|e| format!("SOCKS5 listen {saddr} failed: {e}"))?;
-        eprintln!("[kaze] client SOCKS5 proxy listening on {saddr}");
+        let auth_mode = match &socks5_auth {
+            socks5::Socks5Auth::None => "no-auth",
+            socks5::Socks5Auth::UserPass { .. } => "rfc1929-userpass",
+        };
+        eprintln!("[kaze] client SOCKS5 proxy listening on {saddr} ({auth_mode})");
         let tx = new_tcp_tx.clone();
         let next_sid = next_sid.clone();
+        let auth = Arc::new(socks5_auth);
         tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
                 let tx = tx.clone();
                 let next_sid = next_sid.clone();
+                let auth = auth.clone();
                 tokio::spawn(async move {
-                    match socks5::accept_socks5_connect(&mut tcp).await {
+                    match socks5::accept_socks5_connect_with_auth(&mut tcp, &auth).await {
                         Ok(target) => {
                             let sid = next_sid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let mut cmd = b"DIAL".to_vec();
@@ -1345,6 +1500,7 @@ async fn run_client(
                                 .send(ClientIncomingTcp {
                                     stream_id: sid,
                                     init_cmd: cmd,
+                                    strip_dial_reply: false,
                                     tcp,
                                 })
                                 .await;
@@ -1354,6 +1510,84 @@ async fn run_client(
                         }
                     }
                 });
+            }
+        });
+    }
+
+    if let Some(taddr) = tproxy_bind {
+        let listener = tproxy::bind_tproxy_listener(&taddr)
+            .await
+            .map_err(|e| format!("TPROXY listen {taddr} failed: {e}"))?;
+        let listen_local = listener
+            .local_addr()
+            .map_err(|e| format!("TPROXY local_addr failed: {e}"))?;
+        eprintln!("[kaze] client TPROXY transparent proxy listening on {listen_local}");
+        let tx = new_tcp_tx.clone();
+        let next_sid = next_sid.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                match tproxy::tproxy_original_dst(&tcp, listen_local) {
+                    Ok(orig_dst) => {
+                        let target = tproxy::format_dial_target(orig_dst);
+                        let sid = next_sid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut cmd = b"DIAL".to_vec();
+                        cmd.extend_from_slice(target.as_bytes());
+                        if tx
+                            .send(ClientIncomingTcp {
+                                stream_id: sid,
+                                init_cmd: cmd,
+                                strip_dial_reply: true,
+                                tcp,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[kaze] TPROXY original dst error: {e}");
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(raddr) = redir_bind {
+        let listener = tproxy::bind_redir_listener(&raddr)
+            .await
+            .map_err(|e| format!("REDIRECT listen {raddr} failed: {e}"))?;
+        let listen_local = listener
+            .local_addr()
+            .map_err(|e| format!("REDIRECT local_addr failed: {e}"))?;
+        eprintln!("[kaze] client REDIRECT (SO_ORIGINAL_DST) proxy listening on {listen_local}");
+        let tx = new_tcp_tx.clone();
+        let next_sid = next_sid.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                match tproxy::get_original_dst(&tcp, listen_local) {
+                    Ok(orig_dst) => {
+                        let target = tproxy::format_dial_target(orig_dst);
+                        let sid = next_sid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let mut cmd = b"DIAL".to_vec();
+                        cmd.extend_from_slice(target.as_bytes());
+                        if tx
+                            .send(ClientIncomingTcp {
+                                stream_id: sid,
+                                init_cmd: cmd,
+                                strip_dial_reply: true,
+                                tcp,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[kaze] REDIRECT SO_ORIGINAL_DST error: {e}");
+                    }
+                }
             }
         });
     }
@@ -1411,13 +1645,16 @@ async fn run_client(
             Some(conn) = new_tcp_rx.recv(), if pending.is_none() => {
                 let now = mono_secs(origin);
                 let (tx_to_tcp, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(256);
+                let abort_tcp =
+                    spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone());
                 active_streams.insert(conn.stream_id, ActiveStream {
                     decoder: StreamFrameDecoder::default(),
                     opened: true,
+                    strip_dial_reply: conn.strip_dial_reply,
                     tx_to_tcp: Some(tx_to_tcp),
+                    abort_tcp,
                 });
                 pending=Some(StreamEvent::Data(conn.stream_id,conn.init_cmd));retry_event(&mut session,&mut pending,now);
-                spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone());
                 flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             Some(ev) = stream_ev_rx.recv(), if pending.is_none() => {
@@ -1618,6 +1855,11 @@ async fn drain_client_rx(
                     if let Some(tx) = entry.tx_to_tcp.take() {
                         let _ = tx.send(Vec::new()).await;
                     }
+                } else if entry.strip_dial_reply {
+                    entry.strip_dial_reply = false;
+                    if !(frame.len() >= 2 && frame[0] == 5 && frame[1] == 0) {
+                        abort_local_tcp(entry);
+                    }
                 } else if let Some(tx) = &entry.tx_to_tcp {
                     let _ = tx.send(frame).await;
                 }
@@ -1656,7 +1898,7 @@ async fn flush_client_outbox(
 #[allow(deprecated)]
 async fn main() {
     eprintln!("[kaze] FEC {}", kaze::vector::backend());
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
     let res = match cli.cmd {
         Command::Middle {
             bind,
@@ -1670,6 +1912,8 @@ async fn main() {
             psk,
             target,
             allow_dial,
+            stream,
+            no_stream,
             tun,
             tun_cidr,
             tun_mtu,
@@ -1680,16 +1924,37 @@ async fn main() {
             metrics,
             score,
             max_mbps,
-        } => match resolve_psk(psk) {
-            Ok(psk_bytes) => {
-                run_server(
-                    bind, tls_bind, transport, psk_bytes, target, allow_dial, tun, tun_cidr,
-                    tun_mtu, tier, cert, key, fallback, metrics, score, max_mbps,
-                )
-                .await
+        } => {
+            let env_stream = std::env::var("KAZE_STREAM").ok();
+            match (
+                resolve_psk(psk),
+                resolve_stream_flag(stream, no_stream, env_stream.as_deref()),
+            ) {
+                (Ok(psk_bytes), Ok(stream_enabled)) => {
+                    run_server(
+                        bind,
+                        tls_bind,
+                        transport,
+                        psk_bytes,
+                        target,
+                        allow_dial,
+                        stream_enabled,
+                        tun,
+                        tun_cidr,
+                        tun_mtu,
+                        tier,
+                        cert,
+                        key,
+                        fallback,
+                        metrics,
+                        score,
+                        max_mbps,
+                    )
+                    .await
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
             }
-            Err(e) => Err(e),
-        },
+        }
         Command::Client {
             server,
             tls_server,
@@ -1698,6 +1963,12 @@ async fn main() {
             psk,
             listen,
             socks5,
+            socks5_user,
+            socks5_pass,
+            tproxy,
+            redir,
+            stream,
+            no_stream,
             tun,
             tun_cidr,
             tun_mtu,
@@ -1714,40 +1985,160 @@ async fn main() {
             settle,
             size,
             mbps,
-        } => match (resolve_psk(psk), resolve_profile_arg(profile)) {
-            (Ok(psk_bytes), Ok(profile_impl)) => {
-                run_client(
-                    server,
-                    tls_server,
-                    transport,
-                    paths,
-                    psk_bytes,
-                    listen,
-                    socks5,
-                    tun,
-                    tun_cidr,
-                    tun_mtu,
-                    tier,
-                    ca,
-                    server_name,
-                    profile_impl,
-                    memory,
-                    metrics,
-                    score,
-                    max_mbps,
-                    bench,
-                    seconds,
-                    settle,
-                    size,
-                    mbps,
-                )
-                .await
+        } => {
+            let env_stream = std::env::var("KAZE_STREAM").ok();
+            let tproxy_addr = resolve_opt_env(tproxy, "KAZE_TPROXY");
+            let redir_addr = resolve_opt_env(redir, "KAZE_REDIR");
+            match (
+                resolve_psk(psk),
+                resolve_profile_arg(profile),
+                resolve_stream_flag(stream, no_stream, env_stream.as_deref()),
+                resolve_socks5_auth(socks5_user, socks5_pass),
+            ) {
+                (Ok(psk_bytes), Ok(profile_impl), Ok(stream_enabled), Ok(socks5_auth)) => {
+                    run_client(
+                        server,
+                        tls_server,
+                        transport,
+                        paths,
+                        psk_bytes,
+                        listen,
+                        socks5,
+                        socks5_auth,
+                        tproxy_addr,
+                        redir_addr,
+                        stream_enabled,
+                        tun,
+                        tun_cidr,
+                        tun_mtu,
+                        tier,
+                        ca,
+                        server_name,
+                        profile_impl,
+                        memory,
+                        metrics,
+                        score,
+                        max_mbps,
+                        bench,
+                        seconds,
+                        settle,
+                        size,
+                        mbps,
+                    )
+                    .await
+                }
+                (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+                    Err(e)
+                }
             }
-            (Err(e), _) | (_, Err(e)) => Err(e),
-        },
+        }
     };
     if let Err(e) = res {
         eprintln!("[kaze] error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse_server(args: &[&str]) -> (Option<bool>, bool) {
+        let mut argv = vec!["kaze", "server"];
+        argv.extend_from_slice(args);
+        let cli = Cli::try_parse_from(normalize_cli_args(argv)).unwrap();
+        match cli.cmd {
+            Command::Server {
+                stream, no_stream, ..
+            } => (stream, no_stream),
+            _ => panic!("expected Server"),
+        }
+    }
+
+    fn parse_client(args: &[&str]) -> Command {
+        let mut argv = vec!["kaze", "client", "--server", "127.0.0.1:9000"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(normalize_cli_args(argv)).unwrap().cmd
+    }
+
+    #[test]
+    fn stream_flag_variants_and_defaults() {
+        let (s, ns) = parse_server(&[]);
+        assert!(resolve_stream_flag(s, ns, None).unwrap());
+        assert!(!resolve_stream_flag(s, ns, Some("0")).unwrap());
+        assert!(!resolve_stream_flag(s, ns, Some("false")).unwrap());
+        assert!(!resolve_stream_flag(s, ns, Some("off")).unwrap());
+        assert!(!resolve_stream_flag(s, ns, Some("no")).unwrap());
+        assert!(resolve_stream_flag(s, ns, Some("1")).unwrap());
+        assert!(resolve_stream_flag(s, ns, Some("true")).unwrap());
+        assert!(resolve_stream_flag(s, ns, Some("yes")).unwrap());
+        assert!(resolve_stream_flag(s, ns, Some("on")).unwrap());
+        assert!(resolve_stream_flag(s, ns, Some("maybe")).is_err());
+
+        for flag in [
+            &["--stream"][..],
+            &["-stream"][..],
+            &["--stream=true"][..],
+            &["-stream=true"][..],
+            &["--stream=1"][..],
+            &["--no-stream", "--stream"][..],
+        ] {
+            let (s, ns) = parse_server(flag);
+            assert!(
+                resolve_stream_flag(s, ns, Some("0")).unwrap(),
+                "expected enabled for {flag:?}"
+            );
+        }
+
+        for flag in [
+            &["--no-stream"][..],
+            &["-no-stream"][..],
+            &["--stream=false"][..],
+            &["-stream=false"][..],
+            &["--stream=0"][..],
+            &["--stream", "--no-stream"][..],
+        ] {
+            let (s, ns) = parse_server(flag);
+            assert!(
+                !resolve_stream_flag(s, ns, Some("1")).unwrap(),
+                "expected disabled for {flag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn client_parses_stream_tproxy_redir_and_socks5_auth_flags() {
+        match parse_client(&[
+            "-stream",
+            "--tproxy",
+            "127.0.0.1:12345",
+            "--redir",
+            "127.0.0.1:12346",
+            "--socks5",
+            "127.0.0.1:1080",
+            "--socks5-user",
+            "alice",
+            "--socks5-pass",
+            "secret",
+        ]) {
+            Command::Client {
+                stream,
+                no_stream,
+                tproxy,
+                redir,
+                socks5,
+                socks5_user,
+                socks5_pass,
+                ..
+            } => {
+                assert!(resolve_stream_flag(stream, no_stream, None).unwrap());
+                assert_eq!(tproxy.as_deref(), Some("127.0.0.1:12345"));
+                assert_eq!(redir.as_deref(), Some("127.0.0.1:12346"));
+                assert_eq!(socks5.as_deref(), Some("127.0.0.1:1080"));
+                assert_eq!(socks5_user.as_deref(), Some("alice"));
+                assert_eq!(socks5_pass.as_deref(), Some("secret"));
+            }
+            _ => panic!("expected Client"),
+        }
     }
 }
