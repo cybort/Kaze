@@ -258,6 +258,59 @@ def text_obfs_smoke():
     )
     assert bad.returncode != 0 and b"unknown --obfs mode" in bad.stderr, bad.stderr
 
+def socks_auth_smoke():
+    addr, local = endpoint(), endpoint()
+    srv = [exe, "server", "--bind", addr, "--allow-dial"]
+    cli = [
+        exe, "client", "--server", addr, "--paths", "1",
+        "--socks5", local, "--socks5-user", "alice", "--socks5-pass", "s3cr3t",
+    ]
+    with process(srv):
+        time.sleep(0.5)
+        with process(cli):
+            with connect(local) as s:
+                s.sendall(bytes.fromhex("050100"))
+                assert exact(s, 2) == bytes.fromhex("05ff")
+            with connect(local) as s:
+                s.sendall(bytes.fromhex("050102"))
+                assert exact(s, 2) == bytes.fromhex("0502")
+                s.sendall(b"\x01\x05alice\x05wrong")
+                assert exact(s, 2) == bytes.fromhex("0101")
+            with connect(local) as s:
+                s.sendall(bytes.fromhex("05020002"))
+                assert exact(s, 2) == bytes.fromhex("0502")
+                s.sendall(b"\x01\x05alice\x06s3cr3t")
+                assert exact(s, 2) == bytes.fromhex("0100")
+                s.sendall(bytes.fromhex("050100017f000001") + port.to_bytes(2, "big"))
+                reply = exact(s, 10)
+                assert reply[1] == 0, reply
+                payload = os.urandom(64 * 1024)
+                s.sendall(payload)
+                s.shutdown(socket.SHUT_WR)
+                assert exact(s, len(payload)) == payload
+                assert not s.recv(1)
+    print("socks5 auth OK", flush=True)
+
+
+def no_stream_smoke():
+    bad = subprocess.run(
+        [exe, "client", "--server", "127.0.0.1:9", "--no-stream", "--listen", "127.0.0.1:0"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+    )
+    assert bad.returncode != 0 and b"--stream" in bad.stderr, bad.stderr
+    addr, local = endpoint(), endpoint()
+    srv = [exe, "server", "--bind", addr, "--allow-dial", "--no-stream"]
+    cli = [exe, "client", "--server", addr, "--paths", "1", "--socks5", local]
+    with process(srv):
+        time.sleep(0.5)
+        with process(cli), connect(local) as s:
+            s.sendall(bytes.fromhex("050100"))
+            assert exact(s, 2) == bytes.fromhex("0500")
+            s.sendall(bytes.fromhex("050100017f000001") + port.to_bytes(2, "big"))
+            reply = exact(s, 10)
+            assert reply[1] == 2, reply
+    print("no-stream OK", flush=True)
+
 
 with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Mirror) as service:
     port = service.server_address[1]
@@ -265,6 +318,8 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Mirror) as service:
     relay(True, True)
     relay(True, True, True, True)
     relay(True, True, True)
+    socks_auth_smoke()
+    no_stream_smoke()
     relay(False, True)
     relay(True, False)
     bench()
