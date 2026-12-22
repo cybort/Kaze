@@ -18,6 +18,14 @@ pub fn format_dial_target(addr: SocketAddr) -> String {
     }
 }
 
+fn reject_link_local_ipv6(ip: Ipv6Addr) -> Result<(), String> {
+    if ip.is_unicast_link_local() {
+        Err("link-local IPv6 DIAL targets are unsupported because scope IDs are host-local".into())
+    } else {
+        Ok(())
+    }
+}
+
 /// Validate and normalize a `DIAL<host:port>` target string (IPv4, bracketed IPv6, or domain).
 pub fn parse_dial_target(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
@@ -30,6 +38,7 @@ pub fn parse_dial_target(raw: &str) -> Result<String, String> {
         let ip: Ipv6Addr = ip_str
             .parse()
             .map_err(|_| "invalid IPv6 address in DIAL target".to_string())?;
+        reject_link_local_ipv6(ip)?;
         let port: u16 = port_str
             .parse()
             .map_err(|_| "invalid port in DIAL target".to_string())?;
@@ -68,6 +77,43 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
+fn local_unicast_ips() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    #[cfg(unix)]
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) == 0 {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_addr.is_null() {
+                    let family = i32::from((*ifa.ifa_addr).sa_family);
+                    if family == libc::AF_INET {
+                        let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        ips.push(IpAddr::V4(Ipv4Addr::from(
+                            addr.sin_addr.s_addr.to_ne_bytes(),
+                        )));
+                    } else if family == libc::AF_INET6 {
+                        let addr = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        ips.push(IpAddr::V6(Ipv6Addr::from(addr.sin6_addr.s6_addr)));
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+    ips
+}
+
+fn is_local_ip(ip: IpAddr) -> bool {
+    let ip = canonical_ip(ip);
+    ip.is_loopback()
+        || local_unicast_ips()
+            .into_iter()
+            .any(|local| canonical_ip(local) == ip)
+}
+
 /// Detect whether `orig_dst` points back to the transparent proxy's own listener,
 /// which would otherwise cause an infinite forwarding loop.
 pub fn is_self_loop(orig_dst: SocketAddr, listen_addr: SocketAddr) -> bool {
@@ -79,7 +125,19 @@ pub fn is_self_loop(orig_dst: SocketAddr, listen_addr: SocketAddr) -> bool {
     if dst_ip == listen_ip {
         return true;
     }
-    listen_addr.ip().is_unspecified() && dst_ip.is_loopback()
+    listen_addr.ip().is_unspecified() && is_local_ip(dst_ip)
+}
+
+fn reject_unsupported_transparent_dst(dst: SocketAddr) -> io::Result<()> {
+    if let SocketAddr::V6(v6) = dst {
+        if v6.ip().is_unicast_link_local() || v6.scope_id() != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing link-local or scoped IPv6 transparent target {dst}"),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Decode a POSIX/Linux `sockaddr_in` byte buffer (16 bytes) into a `SocketAddr::V4`.
@@ -150,6 +208,7 @@ pub fn tproxy_original_dst(stream: &TcpStream, listen_addr: SocketAddr) -> io::R
             format!("refusing self-loop TPROXY target {dst}"),
         ));
     }
+    reject_unsupported_transparent_dst(dst)?;
     Ok(dst)
 }
 
@@ -300,12 +359,13 @@ mod platform {
             },
         };
 
-        if is_self_loop(dst, listen_addr) {
+        if is_self_loop(dst, listen_addr) || dst == local {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("refusing self-loop REDIRECT target {dst}"),
             ));
         }
+        reject_unsupported_transparent_dst(dst)?;
         Ok(dst)
     }
 
@@ -407,6 +467,7 @@ mod tests {
         assert!(parse_dial_target("::1:443").is_err());
         assert!(parse_dial_target("[::1]:0").is_err());
         assert!(parse_dial_target("bad host:80").is_err());
+        assert!(parse_dial_target("[fe80::1]:443").is_err());
     }
 
     #[test]
@@ -466,6 +527,21 @@ mod tests {
             "[2001:db8::1]:12345".parse().unwrap(),
             listen_any_v6
         ));
+
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect("8.8.8.8:80").is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    let ip = local.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        let dst = SocketAddr::new(ip, 12345);
+                        assert!(
+                            is_self_loop(dst, listen_any_v4),
+                            "direct connection to local interface {dst} must be a self-loop"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]

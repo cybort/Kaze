@@ -45,11 +45,11 @@ cargo build --locked --release
 ./kaze server --bind 127.0.0.1:9000 --allow-dial
 ./kaze client --server 127.0.0.1:9000 --socks5 127.0.0.1:1080
 
-# 开启 RFC 1929 用户名/密码认证（也可用环境变量 KAZE_SOCKS5_USER / KAZE_SOCKS5_PASS）
+# 开启 RFC 1929 用户名/密码认证。生产环境优先用 KAZE_SOCKS5_USER / KAZE_SOCKS5_PASS，避免密码出现在进程参数里。
 ./kaze client --server 127.0.0.1:9000 --socks5 127.0.0.1:1080 --socks5-user alice --socks5-pass s3cr3t
 ```
 
-服务端默认拒绝动态拨号。开启 `--allow-dial` 后，持有 PSK 的客户端能请求服务端连接 IPv4、域名或 IPv6（`[addr]:port`）目标地址。请限制出口网络和可访问的内网服务。未配置认证时保持无认证（方法 `0x00`）兼容；配置 `--socks5-user` 与 `--socks5-pass`（须成对提供、各 1–255 字节）后仅接受 RFC 1929（方法 `0x02`）并使用常量时间比对校验凭据。无 UDP ASSOCIATE 或 BIND。
+服务端默认拒绝动态拨号。开启 `--allow-dial` 后，持有 PSK 的客户端能请求服务端连接 IPv4、域名或 IPv6（`[addr]:port`）目标地址。请限制出口网络和可访问的内网服务。未配置认证时保持无认证（方法 `0x00`）兼容；配置 `--socks5-user` 与 `--socks5-pass`（须成对提供、各 1–255 字节）后仅接受 RFC 1929（方法 `0x02`）并使用常量时间比对校验凭据。RFC 1929 在 SOCKS5 本地 TCP 上以明文传递凭据，监听地址应限制在可信本机或受控网络。无 UDP ASSOCIATE 或 BIND。
 
 ### 流模式开关（`--stream` / `-stream`）与透明截流（TPROXY / REDIRECT）
 
@@ -65,7 +65,7 @@ Linux 客户端支持通过透明代理自动截流并经 `DIAL<host:port>` 交�
 ./kaze client --server 192.0.2.2:9000 --redir 0.0.0.0:12346
 ```
 
-透明代理内置自环拦截，拒绝将直连到监听地址本身的连接误判为透明截流目标。
+透明代理内置自环拦截：直连到监听端口且目的地址属于本机（含通配监听下的接口地址）时拒绝转发。链路本地或带 scope 的 IPv6 目的地址会被拒绝，因为接口索引只在本机有效，不能原样交给对端代拨。
 
 ### 条带纠错和多端口
 

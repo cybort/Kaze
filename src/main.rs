@@ -3,7 +3,8 @@
 use kaze::ports;
 use kaze::quic;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::ffi::OsString;
+use std::net::{Shutdown, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -211,10 +212,10 @@ fn parse_bool_flag(raw: &str) -> Result<bool, String> {
     }
 }
 
-fn normalize_cli_args<I, S>(args: I) -> Vec<String>
+fn normalize_cli_args<I, S>(args: I) -> Vec<OsString>
 where
     I: IntoIterator<Item = S>,
-    S: Into<String>,
+    S: Into<OsString>,
 {
     let mut out = Vec::new();
     let mut passthrough = false;
@@ -227,8 +228,12 @@ where
         if s == "--" {
             passthrough = true;
             out.push(s);
-        } else if s == "-stream" || s == "-no-stream" || s.starts_with("-stream=") {
-            out.push(format!("-{s}"));
+        } else if let Some(text) = s.to_str() {
+            if text == "-stream" || text == "-no-stream" || text.starts_with("-stream=") {
+                out.push(format!("-{text}").into());
+            } else {
+                out.push(s);
+            }
         } else {
             out.push(s);
         }
@@ -437,6 +442,14 @@ struct ActiveStream {
     opened: bool,
     strip_dial_reply: bool,
     tx_to_tcp: Option<mpsc::Sender<Vec<u8>>>,
+    abort_tcp: Option<std::net::TcpStream>,
+}
+
+fn abort_local_tcp(entry: &mut ActiveStream) {
+    if let Some(sock) = entry.abort_tcp.take() {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    entry.tx_to_tcp.take();
 }
 
 fn spawn_tcp_bridge(
@@ -444,8 +457,19 @@ fn spawn_tcp_bridge(
     tcp: TcpStream,
     mut rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
     tx_to_tunnel: mpsc::Sender<StreamEvent>,
-) {
+) -> Option<std::net::TcpStream> {
     let _ = tcp.set_nodelay(true);
+    let (tcp, abort) = match tcp.into_std() {
+        Ok(std_tcp) => {
+            let _ = std_tcp.set_nonblocking(true);
+            let abort = std_tcp.try_clone().ok();
+            match TcpStream::from_std(std_tcp) {
+                Ok(tcp) => (tcp, abort),
+                Err(_) => return None,
+            }
+        }
+        Err(_) => return None,
+    };
     let (mut rd, mut wr) = tcp.into_split();
 
     tokio::spawn(async move {
@@ -483,6 +507,7 @@ fn spawn_tcp_bridge(
             }
         }
     });
+    abort
 }
 
 // ---------------------------------------------------------------------------
@@ -988,6 +1013,7 @@ async fn flush_server_session(
             opened: false,
             strip_dial_reply: false,
             tx_to_tcp: None,
+            abort_tcp: None,
         });
         entry.decoder.push(&bytes);
         while let Some(frame) = entry.decoder.next_frame() {
@@ -1619,14 +1645,16 @@ async fn run_client(
             Some(conn) = new_tcp_rx.recv(), if pending.is_none() => {
                 let now = mono_secs(origin);
                 let (tx_to_tcp, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(256);
+                let abort_tcp =
+                    spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone());
                 active_streams.insert(conn.stream_id, ActiveStream {
                     decoder: StreamFrameDecoder::default(),
                     opened: true,
                     strip_dial_reply: conn.strip_dial_reply,
                     tx_to_tcp: Some(tx_to_tcp),
+                    abort_tcp,
                 });
                 pending=Some(StreamEvent::Data(conn.stream_id,conn.init_cmd));retry_event(&mut session,&mut pending,now);
-                spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone());
                 flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref()).await;
             }
             Some(ev) = stream_ev_rx.recv(), if pending.is_none() => {
@@ -1830,9 +1858,7 @@ async fn drain_client_rx(
                 } else if entry.strip_dial_reply {
                     entry.strip_dial_reply = false;
                     if !(frame.len() >= 2 && frame[0] == 5 && frame[1] == 0) {
-                        if let Some(tx) = entry.tx_to_tcp.take() {
-                            let _ = tx.send(Vec::new()).await;
-                        }
+                        abort_local_tcp(entry);
                     }
                 } else if let Some(tx) = &entry.tx_to_tcp {
                     let _ = tx.send(frame).await;
@@ -1872,7 +1898,7 @@ async fn flush_client_outbox(
 #[allow(deprecated)]
 async fn main() {
     eprintln!("[kaze] FEC {}", kaze::vector::backend());
-    let cli = Cli::parse_from(normalize_cli_args(std::env::args()));
+    let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
     let res = match cli.cmd {
         Command::Middle {
             bind,

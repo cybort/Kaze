@@ -514,6 +514,41 @@ fn cli_no_stream_rejects_tcp_listeners_and_partial_socks5_auth() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_does_not_panic_on_non_utf8_cert_path() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::process::Command;
+
+    let exe = env!("CARGO_BIN_EXE_kaze");
+    let path = OsString::from_vec(b"/tmp/kaze-missing-cert-\xff.pem".to_vec());
+    let out = Command::new(exe)
+        .env(
+            "KAZE_PSK",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .arg("server")
+        .arg("--bind")
+        .arg("127.0.0.1:0")
+        .arg("--cert")
+        .arg(&path)
+        .arg("--key")
+        .arg(&path)
+        .output()
+        .expect("spawn kaze server with non-utf8 cert path");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked"),
+        "non-UTF-8 --cert path must not panic: {stderr}"
+    );
+    assert!(
+        out.status.code().is_some(),
+        "non-UTF-8 --cert path must exit normally: {:?}",
+        out.status
+    );
+}
+
 #[test]
 fn e2e_socks5_rfc1929_auth_and_server_no_stream_rejection() {
     use std::io::{Read, Write};
