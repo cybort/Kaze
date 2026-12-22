@@ -205,11 +205,12 @@ impl KazeSession {
             cfg.rate.burst_bytes,
             cfg.rate.min_wire_bw_bps,
         );
-        let mtu_budget = MtuBudget::compute(
+        let mtu_budget = MtuBudget::compute_with_obfs(
             "udp",
             cfg.mtu.outer_pmtu,
             cfg.mtu.ip_header_bytes,
             cfg.mtu.pad_reserve_bytes,
+            cfg.mtu.obfs_reserve_bytes,
         )
         .expect("default MTU budget");
         let prober = SizeBlackholeProber::new(
@@ -372,11 +373,12 @@ impl KazeSession {
                 path.trial.stale = path.path_id != pid;
             }
         }
-        if let Ok(b) = MtuBudget::compute(
+        if let Ok(b) = MtuBudget::compute_with_obfs(
             &kind,
             self.cfg.mtu.outer_pmtu,
             self.cfg.mtu.ip_header_bytes,
             self.cfg.mtu.pad_reserve_bytes,
+            self.cfg.mtu.obfs_reserve_bytes,
         ) {
             self.mtu_budget = b;
         }
@@ -670,6 +672,15 @@ impl KazeSession {
             _ => {}
         }
         Some(pkt_num)
+    }
+
+    /// Charge obfuscation expansion (outer wire bytes minus the inner Kaze frame already billed).
+    pub fn charge_obfs_expansion(&mut self, inner_len: usize, outer_len: usize, now: f64) {
+        if outer_len > inner_len {
+            let extra = outer_len - inner_len;
+            self.wire_budget.consume_or_debt(extra, now);
+            self.metrics.wire_bytes_sent += extra as u64;
+        }
     }
 
     // ------------------------------------------------------------------

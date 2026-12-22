@@ -67,6 +67,17 @@ impl WireBudget {
             false
         }
     }
+
+    /// Charge bytes after a packet has already been admitted (e.g. obfuscation expansion).
+    /// Tokens may go negative so prepaid reliable frames are never dropped at flush time.
+    pub fn consume_or_debt(&mut self, nbytes: usize, now: f64) {
+        self.refill(now);
+        self.tokens_bytes -= nbytes as f64;
+    }
+
+    pub fn tokens_bytes(&self) -> f64 {
+        self.tokens_bytes
+    }
 }
 
 // ---------------------------------------------------------------------------

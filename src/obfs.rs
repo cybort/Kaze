@@ -4,7 +4,9 @@
 //! - `random`: fully randomized wire (random salt + ChaCha20-Poly1305 + random-length padding),
 //!   statistically indistinguishable from uniform random bytes.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::sync::Arc;
 
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -22,6 +24,11 @@ pub use lexis_text_cipher::{
 const KAZE_TEXT_OBFS_DOMAIN: &[u8] = b"kaze-text-obfs-v1";
 const REORDER_AHEAD: u64 = 32;
 const REORDER_BEHIND: u64 = 16;
+/// Authenticated lookahead used to recover after a long consecutive-loss burst.
+const RESYNC_AHEAD: u64 = 4096;
+const TEXT_MAX_PEERS: usize = 4096;
+/// Default outer UDP payload budget (path PMTU 1450 minus IPv4+UDP headers).
+pub const DEFAULT_UDP_PAYLOAD_BUDGET: usize = 1450 - 20 - 8;
 
 /// Obfuscation mode for Kaze's UDP wire layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -61,10 +68,78 @@ impl ObfsMode {
     }
 }
 
+/// Identity of an obfuscation peer: native UDP 4-tuple or a sidecar/FakeTCP path id.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub enum ObfsPeerId {
+    Udp { index: usize, addr: SocketAddr },
+    Path(String),
+}
+
+impl ObfsPeerId {
+    pub fn udp(index: usize, addr: SocketAddr) -> Self {
+        Self::Udp { index, addr }
+    }
+}
+
+/// UDP payload budget derived from the configured outer path MTU.
+pub fn udp_payload_budget(outer_pmtu: usize, ip_header: usize) -> usize {
+    outer_pmtu.saturating_sub(ip_header + 8)
+}
+
+/// Worst-case extra bytes `random` mode adds on top of an inner Kaze frame.
+pub fn random_obfs_reserve() -> usize {
+    RANDOM_MIN_WIRE + RANDOM_PAD_MAX
+}
+
+/// Conservative `text` expansion reserve so inner frames stay inside `udp_budget`.
+///
+/// Honey padding plus natural-language encoding expands small frames sharply; this
+/// samples the live codec and keeps a safety margin. Seal-time `max_wire` is the
+/// hard cap if a particular encoding still overshoots.
+pub fn text_obfs_reserve(psk: &[u8], udp_budget: usize) -> usize {
+    let codec = TextObfsCodec::from_kaze_psk(psk);
+    let mut max_inner = 64usize;
+    for inner in (64..=udp_budget.min(512)).step_by(8) {
+        let mut fits = true;
+        for counter in 1..=12u64 {
+            match codec.seal_max_wire(
+                Direction::ClientToServer,
+                counter,
+                &vec![0x5a; inner],
+                udp_budget,
+            ) {
+                Ok(wire) if wire.len() <= udp_budget => {}
+                _ => {
+                    fits = false;
+                    break;
+                }
+            }
+        }
+        if fits {
+            max_inner = inner;
+        } else {
+            break;
+        }
+    }
+    // Handshake frames are 108 bytes; keep at least that much room when the path allows.
+    max_inner = max_inner.max(108.min(udp_budget.saturating_sub(1)));
+    udp_budget.saturating_sub(max_inner)
+}
+
+/// Bytes to reserve on the outer datagram for the selected obfuscation mode.
+pub fn obfs_mtu_reserve(mode: ObfsMode, psk: &[u8], udp_budget: usize) -> usize {
+    match mode {
+        ObfsMode::None => 0,
+        ObfsMode::Random => random_obfs_reserve().min(udp_budget.saturating_sub(64)),
+        ObfsMode::Text => text_obfs_reserve(psk, udp_budget),
+    }
+}
+
 /// Kaze `text` obfuscation codec reusing Kaze's PSK via domain-separated HKDF-SHA256.
 #[derive(Clone)]
 pub struct TextObfsCodec {
     cipher: LexisTextCipher,
+    max_wire: usize,
 }
 
 impl TextObfsCodec {
@@ -83,11 +158,22 @@ impl TextObfsCodec {
                 ..Default::default()
             },
         );
-        Self { cipher }
+        Self {
+            cipher,
+            max_wire: usize::MAX,
+        }
     }
 
     pub fn cipher(&self) -> &LexisTextCipher {
         &self.cipher
+    }
+
+    pub fn set_max_wire(&mut self, max_wire: usize) {
+        self.max_wire = max_wire.max(64);
+    }
+
+    pub fn max_wire(&self) -> usize {
+        self.max_wire
     }
 
     pub fn seal(
@@ -96,8 +182,18 @@ impl TextObfsCodec {
         counter: u64,
         plaintext: &[u8],
     ) -> Result<Vec<u8>, CipherError> {
+        self.seal_max_wire(dir, counter, plaintext, self.max_wire)
+    }
+
+    pub fn seal_max_wire(
+        &self,
+        dir: Direction,
+        counter: u64,
+        plaintext: &[u8],
+        max_wire: usize,
+    ) -> Result<Vec<u8>, CipherError> {
         self.cipher
-            .seal_frame(dir, counter, 0, plaintext)
+            .seal_frame_max_wire(dir, counter, 0, plaintext, max_wire)
             .map(String::into_bytes)
     }
 
@@ -153,41 +249,82 @@ impl TextPeerState {
 
     /// Open one incoming packet using the sliding replay-protected counter window.
     pub fn open(&mut self, codec: &TextObfsCodec, dir: Direction, wire: &[u8]) -> Option<Vec<u8>> {
-        let prose = std::str::from_utf8(wire).ok()?;
+        self.open_with_hint(codec, dir, wire, None)
+    }
 
-        // Fast path: in-order packet at rx_expected.
-        if !self.rx_seen.contains(&self.rx_expected) {
-            if let Ok(pt) = codec.cipher.open_frame(dir, self.rx_expected, 0, prose) {
-                self.record_seen(self.rx_expected);
-                return Some(pt);
-            }
+    /// Open with an optional high-water hint used after NAT rebinding of a live path.
+    pub fn open_with_hint(
+        &mut self,
+        codec: &TextObfsCodec,
+        dir: Direction,
+        wire: &[u8],
+        high_water: Option<u64>,
+    ) -> Option<Vec<u8>> {
+        let prose = std::str::from_utf8(wire).ok()?;
+        if !looks_like_text_prose(codec, prose) {
+            return None;
         }
 
-        // Look ahead for dropped or reordered packets.
+        if let Some(pt) = self.try_counter(codec, dir, prose, self.rx_expected) {
+            return Some(pt);
+        }
+
         for offset in 1..=REORDER_AHEAD {
             let c = self.rx_expected.saturating_add(offset);
-            if self.rx_seen.contains(&c) {
-                continue;
-            }
-            if let Ok(pt) = codec.cipher.open_frame(dir, c, 0, prose) {
-                self.record_seen(c);
+            if let Some(pt) = self.try_counter(codec, dir, prose, c) {
                 return Some(pt);
             }
         }
 
-        // Look slightly behind for late-arriving out-of-order packets (never replays).
         let floor = self.rx_expected.saturating_sub(REORDER_BEHIND).max(1);
         for c in (floor..self.rx_expected).rev() {
-            if self.rx_seen.contains(&c) {
-                continue;
-            }
-            if let Ok(pt) = codec.cipher.open_frame(dir, c, 0, prose) {
-                self.record_seen(c);
+            if let Some(pt) = self.try_counter(codec, dir, prose, c) {
                 return Some(pt);
+            }
+        }
+
+        // Long outage: keep searching forward so a gap > 32 cannot permanently lock the path.
+        for offset in (REORDER_AHEAD + 1)..=RESYNC_AHEAD {
+            let c = self.rx_expected.saturating_add(offset);
+            if let Some(pt) = self.try_counter(codec, dir, prose, c) {
+                return Some(pt);
+            }
+        }
+
+        // Fresh peer after rebinding: search around the server-wide high-water mark.
+        if let Some(hw) = high_water {
+            let start = hw.saturating_sub(REORDER_BEHIND).max(1);
+            let end = hw.saturating_add(RESYNC_AHEAD);
+            for c in start..=end {
+                if let Some(pt) = self.try_counter(codec, dir, prose, c) {
+                    return Some(pt);
+                }
             }
         }
 
         None
+    }
+
+    fn try_counter(
+        &mut self,
+        codec: &TextObfsCodec,
+        dir: Direction,
+        prose: &str,
+        c: u64,
+    ) -> Option<Vec<u8>> {
+        if c == 0 || self.rx_seen.contains(&c) {
+            return None;
+        }
+        let floor = self.rx_expected.saturating_sub(REORDER_BEHIND).max(1);
+        if c < floor {
+            return None;
+        }
+        if let Ok(pt) = codec.cipher.open_frame(dir, c, 0, prose) {
+            self.record_seen(c);
+            Some(pt)
+        } else {
+            None
+        }
     }
 
     fn record_seen(&mut self, c: u64) {
@@ -205,6 +342,93 @@ impl TextPeerState {
         // Prune old entries strictly below the reorder floor (keep recent seen to block replays).
         let min_keep = self.rx_expected.saturating_sub(REORDER_BEHIND);
         self.rx_seen.retain(|&k| k >= min_keep);
+    }
+
+    pub fn rx_expected(&self) -> u64 {
+        self.rx_expected
+    }
+
+    pub fn tx_counter(&self) -> u64 {
+        self.tx_counter
+    }
+}
+
+fn looks_like_text_prose(codec: &TextObfsCodec, prose: &str) -> bool {
+    if prose.is_empty() || !prose.bytes().all(|b| b.is_ascii_lowercase() || b == b' ') {
+        return false;
+    }
+    prose
+        .split(' ')
+        .all(|w| !w.is_empty() && codec.cipher.keys().model.index.contains_key(w))
+}
+
+/// Server-side `text` obfuscation: shared codec (`Arc`) plus per-peer counter state.
+/// Peers are inserted only after a datagram authenticates, so unauthenticated floods
+/// cannot evict live sessions.
+pub struct ServerTextObfs {
+    pub codec: Arc<TextObfsCodec>,
+    peers: HashMap<ObfsPeerId, TextPeerState>,
+    high_water: u64,
+}
+
+impl ServerTextObfs {
+    pub fn new(psk: &[u8]) -> Self {
+        Self {
+            codec: Arc::new(TextObfsCodec::from_kaze_psk(psk)),
+            peers: HashMap::new(),
+            high_water: 0,
+        }
+    }
+
+    pub fn set_max_wire(&mut self, max_wire: usize) {
+        if let Some(codec) = Arc::get_mut(&mut self.codec) {
+            codec.set_max_wire(max_wire);
+        }
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn contains_peer(&self, peer: &ObfsPeerId) -> bool {
+        self.peers.contains_key(peer)
+    }
+
+    fn maybe_evict_for(&mut self, peer: &ObfsPeerId) {
+        if self.peers.len() >= TEXT_MAX_PEERS && !self.peers.contains_key(peer) {
+            if let Some(evict) = self.peers.keys().next().cloned() {
+                self.peers.remove(&evict);
+            }
+        }
+    }
+
+    pub fn open(&mut self, peer: ObfsPeerId, wire: &[u8]) -> Option<Vec<u8>> {
+        if let Some(st) = self.peers.get_mut(&peer) {
+            let pt = st.open(&self.codec, Direction::ClientToServer, wire)?;
+            self.high_water = self.high_water.max(st.rx_expected().saturating_sub(1));
+            return Some(pt);
+        }
+        let mut trial = TextPeerState::new();
+        let hint = if self.high_water > RESYNC_AHEAD {
+            Some(self.high_water)
+        } else {
+            None
+        };
+        let pt = trial.open_with_hint(&self.codec, Direction::ClientToServer, wire, hint)?;
+        self.maybe_evict_for(&peer);
+        self.high_water = self.high_water.max(trial.rx_expected().saturating_sub(1));
+        self.peers.insert(peer, trial);
+        Some(pt)
+    }
+
+    pub fn seal(&mut self, peer: ObfsPeerId, pkt: &[u8]) -> Option<Vec<u8>> {
+        self.maybe_evict_for(&peer);
+        let codec = Arc::clone(&self.codec);
+        self.peers
+            .entry(peer)
+            .or_default()
+            .seal(&codec, Direction::ServerToClient, pkt)
+            .ok()
     }
 }
 
@@ -240,6 +464,7 @@ const RANDOM_SALT_CACHE: usize = 65536;
 pub struct RandomObfsCodec {
     c2s_key: [u8; 32],
     s2c_key: [u8; 32],
+    max_wire: usize,
 }
 
 impl RandomObfsCodec {
@@ -253,7 +478,19 @@ impl RandomObfsCodec {
         let mut s2c_key = [0u8; 32];
         c2s_key.copy_from_slice(&okm[..32]);
         s2c_key.copy_from_slice(&okm[32..]);
-        Self { c2s_key, s2c_key }
+        Self {
+            c2s_key,
+            s2c_key,
+            max_wire: RANDOM_MAX_WIRE,
+        }
+    }
+
+    pub fn set_max_wire(&mut self, max_wire: usize) {
+        self.max_wire = max_wire.clamp(RANDOM_MIN_WIRE, RANDOM_MAX_WIRE);
+    }
+
+    pub fn max_wire(&self) -> usize {
+        self.max_wire
     }
 
     fn dir_key(&self, dir: Direction) -> &[u8; 32] {
@@ -291,10 +528,11 @@ impl RandomObfsCodec {
             return Err("random obfs payload too large".into());
         }
         let base = RANDOM_MIN_WIRE + payload.len();
-        if base > RANDOM_MAX_WIRE {
-            return Err("random obfs payload exceeds receive buffer".into());
+        let wire_cap = self.max_wire.min(RANDOM_MAX_WIRE);
+        if base > wire_cap {
+            return Err("random obfs payload exceeds path MTU or receive buffer".into());
         }
-        let max_pad = RANDOM_PAD_MAX.min(RANDOM_MAX_WIRE - base);
+        let max_pad = RANDOM_PAD_MAX.min(wire_cap - base);
         // Uniform pad length in 0..=max_pad via rejection sampling (no modulo bias).
         let pad_len = loop {
             let mut b = [0u8; 1];
@@ -448,12 +686,14 @@ impl RandomPeerState {
     }
 }
 
-/// Server-side `random` obfuscation state: per-peer replay windows keyed by
-/// `(socket index, peer address)`, plus a bounded cache of recently seen packet salts
-/// that rejects exact replays even when the sender rebinds to a new source port.
+/// Server-side `random` obfuscation state: per-peer replay windows, a session-scoped
+/// monotonic TX sequence (so NAT rebinding does not restart replies at 1), and a bounded
+/// cache of recently seen packet salts that rejects exact replays across source ports.
 pub struct ServerRandomObfs {
     pub codec: RandomObfsCodec,
-    peers: std::collections::HashMap<(usize, std::net::SocketAddr), RandomPeerState>,
+    peers: HashMap<ObfsPeerId, RandomPeerState>,
+    session_tx: HashMap<u64, u64>,
+    peer_session: HashMap<ObfsPeerId, u64>,
     salts: HashSet<[u8; RANDOM_SALT_LEN]>,
     salt_order: VecDeque<[u8; RANDOM_SALT_LEN]>,
 }
@@ -462,24 +702,40 @@ impl ServerRandomObfs {
     pub fn new(psk: &[u8]) -> Self {
         Self {
             codec: RandomObfsCodec::from_kaze_psk(psk),
-            peers: std::collections::HashMap::new(),
+            peers: HashMap::new(),
+            session_tx: HashMap::new(),
+            peer_session: HashMap::new(),
             salts: HashSet::new(),
             salt_order: VecDeque::new(),
         }
     }
 
-    pub fn open(&mut self, peer: (usize, std::net::SocketAddr), wire: &[u8]) -> Option<Vec<u8>> {
+    pub fn set_max_wire(&mut self, max_wire: usize) {
+        self.codec.set_max_wire(max_wire);
+    }
+
+    fn maybe_evict_for(&mut self, peer: &ObfsPeerId) {
+        if self.peers.len() >= RANDOM_MAX_PEERS && !self.peers.contains_key(peer) {
+            if let Some(evict) = self.peers.keys().next().cloned() {
+                self.peers.remove(&evict);
+                self.peer_session.remove(&evict);
+            }
+        }
+    }
+
+    pub fn bind_session(&mut self, peer: ObfsPeerId, session_id: u64) {
+        self.peer_session.insert(peer, session_id);
+        self.session_tx.entry(session_id).or_insert(1);
+    }
+
+    pub fn open(&mut self, peer: ObfsPeerId, wire: &[u8]) -> Option<Vec<u8>> {
         let (seq, pt) = self.codec.open_raw(Direction::ClientToServer, wire)?;
         let mut salt = [0u8; RANDOM_SALT_LEN];
         salt.copy_from_slice(&wire[..RANDOM_SALT_LEN]);
         if self.salts.contains(&salt) {
             return None;
         }
-        if self.peers.len() >= RANDOM_MAX_PEERS && !self.peers.contains_key(&peer) {
-            if let Some(evict) = self.peers.keys().next().copied() {
-                self.peers.remove(&evict);
-            }
-        }
+        self.maybe_evict_for(&peer);
         let st = self.peers.entry(peer).or_default();
         if !st.rx.accept(seq) {
             return None;
@@ -493,16 +749,22 @@ impl ServerRandomObfs {
         }
         Some(pt)
     }
-}
 
-impl ServerRandomObfs {
-    /// Per-peer state; its transmit counter gives each peer path its own monotonic sequence.
-    pub fn peer_mut(&mut self, peer: (usize, std::net::SocketAddr)) -> &mut RandomPeerState {
-        if self.peers.len() >= RANDOM_MAX_PEERS && !self.peers.contains_key(&peer) {
-            if let Some(evict) = self.peers.keys().next().copied() {
-                self.peers.remove(&evict);
-            }
-        }
+    /// Seal a server reply. TX sequence is monotonic per authenticated session, not per address.
+    pub fn seal(&mut self, peer: ObfsPeerId, session_id: u64, pkt: &[u8]) -> Option<Vec<u8>> {
+        self.bind_session(peer.clone(), session_id);
+        let seq = {
+            let slot = self.session_tx.entry(session_id).or_insert(1);
+            let seq = *slot;
+            *slot = slot.saturating_add(1);
+            seq
+        };
+        self.codec.seal(Direction::ServerToClient, seq, pkt).ok()
+    }
+
+    /// Per-peer RX state. Prefer [`Self::seal`] so TX stays session-monotonic.
+    pub fn peer_mut(&mut self, peer: ObfsPeerId) -> &mut RandomPeerState {
+        self.maybe_evict_for(&peer);
         self.peers.entry(peer).or_default()
     }
 }
@@ -575,14 +837,172 @@ mod tests {
         assert!(rx.open(&codec, Direction::ClientToServer, &p1).is_none());
         assert!(rx.open(&codec, Direction::ClientToServer, &p3).is_none());
     }
+
+    #[test]
+    fn text_peer_recovers_after_more_than_32_consecutive_losses() {
+        let codec = TextObfsCodec::from_kaze_psk(&[0x7au8; 32]);
+        let mut tx = TextPeerState::new();
+        let mut rx = TextPeerState::new();
+        let mut wires = Vec::new();
+        for i in 1..=80u64 {
+            wires.push(
+                tx.seal(
+                    &codec,
+                    Direction::ClientToServer,
+                    format!("p{i}").as_bytes(),
+                )
+                .unwrap(),
+            );
+        }
+        assert_eq!(
+            rx.open(&codec, Direction::ClientToServer, &wires[0])
+                .unwrap(),
+            b"p1"
+        );
+        // Drop counters 2..=51 (50 consecutive losses), then resume.
+        assert_eq!(
+            rx.open(&codec, Direction::ClientToServer, &wires[51])
+                .unwrap(),
+            b"p52"
+        );
+        assert_eq!(
+            rx.open(&codec, Direction::ClientToServer, &wires[52])
+                .unwrap(),
+            b"p53"
+        );
+        // Replay of the recovered packet is still rejected.
+        assert!(rx
+            .open(&codec, Direction::ClientToServer, &wires[51])
+            .is_none());
+        // Honey open on a forged frame still never panics.
+        let hv = codec.open_honey(Direction::ClientToServer, 1, b"not a real frame");
+        assert!(hv.format_valid || !hv.decoy_prose.is_empty() || hv.body.is_empty());
+    }
+
+    #[test]
+    fn text_server_clone_shares_codec_and_skips_unauthenticated_eviction() {
+        let psk = [0x91u8; 32];
+        let mut srv = ServerTextObfs::new(&psk);
+        let codec = Arc::clone(&srv.codec);
+        assert!(Arc::ptr_eq(&codec, &srv.codec));
+        let cloned = (*codec).clone();
+        assert!(Arc::ptr_eq(
+            &codec.cipher().keys().model.words,
+            &cloned.cipher().keys().model.words
+        ));
+
+        let client = TextObfsCodec::from_kaze_psk(&psk);
+        let mut tx = TextPeerState::new();
+        let live = ObfsPeerId::udp(0, "127.0.0.1:1000".parse().unwrap());
+        let wire = tx
+            .seal(&client, Direction::ClientToServer, b"hello-live")
+            .unwrap();
+        assert_eq!(srv.open(live.clone(), &wire).unwrap(), b"hello-live");
+        assert_eq!(srv.peer_count(), 1);
+
+        // Fill the table to capacity with already-authenticated dummy peers.
+        for i in 1..TEXT_MAX_PEERS {
+            srv.peers
+                .insert(ObfsPeerId::Path(format!("dummy-{i}")), TextPeerState::new());
+        }
+        assert_eq!(srv.peer_count(), TEXT_MAX_PEERS);
+
+        // Unauthenticated garbage from a new address must not evict the live peer.
+        let attacker = ObfsPeerId::udp(0, "127.0.0.1:9".parse().unwrap());
+        assert!(srv.open(attacker, b"the quick brown fox").is_none());
+        assert!(srv.contains_peer(&live));
+        let reply = srv.seal(live.clone(), b"still-alive").unwrap();
+        let mut crx = TextPeerState::new();
+        assert_eq!(
+            crx.open(&client, Direction::ServerToClient, &reply)
+                .unwrap(),
+            b"still-alive"
+        );
+    }
+
+    #[test]
+    fn text_and_random_wire_respect_udp_payload_budget() {
+        let psk = [0x22u8; 32];
+        let budget = DEFAULT_UDP_PAYLOAD_BUDGET;
+        let mut text = TextObfsCodec::from_kaze_psk(&psk);
+        text.set_max_wire(budget);
+        for n in [72usize, 108, 160] {
+            for c in 1..=16u64 {
+                let wire = text
+                    .seal(Direction::ClientToServer, c, &vec![7u8; n])
+                    .unwrap();
+                assert!(
+                    wire.len() <= budget,
+                    "text wire {} > budget {budget} for inner {n}",
+                    wire.len()
+                );
+                assert!(wire.iter().all(|b| b.is_ascii_lowercase() || *b == b' '));
+            }
+        }
+        let mut random = RandomObfsCodec::from_kaze_psk(&psk);
+        random.set_max_wire(budget);
+        let inner = budget - random_obfs_reserve();
+        for c in 1..=32u64 {
+            let wire = random
+                .seal(Direction::ClientToServer, c, &vec![9u8; inner])
+                .unwrap();
+            assert!(
+                wire.len() <= budget,
+                "random wire {} > {budget}",
+                wire.len()
+            );
+        }
+        let reserve = obfs_mtu_reserve(ObfsMode::Text, &psk, budget);
+        assert!(reserve > 0 && reserve < budget);
+        let rreserve = obfs_mtu_reserve(ObfsMode::Random, &psk, budget);
+        assert_eq!(rreserve, random_obfs_reserve());
+    }
+
+    #[test]
+    fn sidecar_path_text_and_random_roundtrip() {
+        let psk = [0x44u8; 32];
+        let peer = ObfsPeerId::Path("fake-0".into());
+        let mut text = ServerTextObfs::new(&psk);
+        let client = TextObfsCodec::from_kaze_psk(&psk);
+        let mut tx = TextPeerState::new();
+        let wire = tx
+            .seal(&client, Direction::ClientToServer, b"sidecar-text")
+            .unwrap();
+        assert_eq!(text.open(peer.clone(), &wire).unwrap(), b"sidecar-text");
+        let reply = text.seal(peer.clone(), b"sidecar-text-ack").unwrap();
+        let mut crx = TextPeerState::new();
+        assert_eq!(
+            crx.open(&client, Direction::ServerToClient, &reply)
+                .unwrap(),
+            b"sidecar-text-ack"
+        );
+
+        let mut random = ServerRandomObfs::new(&psk);
+        let rc = RandomObfsCodec::from_kaze_psk(&psk);
+        let mut rtx = RandomPeerState::new();
+        let rwire = rtx
+            .seal(&rc, Direction::ClientToServer, b"sidecar-random")
+            .unwrap();
+        assert_eq!(
+            random.open(peer.clone(), &rwire).unwrap(),
+            b"sidecar-random"
+        );
+        random.bind_session(peer.clone(), 7);
+        let rreply = random.seal(peer, 7, b"sidecar-random-ack").unwrap();
+        let mut rrx = RandomPeerState::new();
+        assert_eq!(
+            rrx.open(&rc, Direction::ServerToClient, &rreply).unwrap(),
+            b"sidecar-random-ack"
+        );
+    }
 }
 
 #[cfg(test)]
 mod random_tests {
     use super::*;
 
-    fn addr(port: u16) -> (usize, std::net::SocketAddr) {
-        (0, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+    fn addr(port: u16) -> ObfsPeerId {
+        ObfsPeerId::udp(0, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
     }
 
     #[test]
@@ -784,14 +1204,60 @@ mod random_tests {
         assert!(srv.open(addr(2000), &sent[50]).is_none());
         // Server -> client sealing per peer roundtrips on the client.
         let mut crx = RandomPeerState::new();
-        let codec = srv.codec.clone();
-        let r1 = srv
-            .peer_mut(addr(2000))
-            .seal(&codec, Direction::ServerToClient, b"r1")
-            .unwrap();
+        srv.bind_session(addr(2000), 42);
+        let r1 = srv.seal(addr(2000), 42, b"r1").unwrap();
         assert_eq!(
             crx.open(&client, Direction::ServerToClient, &r1).unwrap(),
             b"r1"
         );
+    }
+
+    #[test]
+    fn random_nat_rebind_keeps_monotonic_server_tx_seq() {
+        let psk = [0x77u8; 32];
+        let client = RandomObfsCodec::from_kaze_psk(&psk);
+        let mut ctx = RandomPeerState::new();
+        let mut crx = RandomPeerState::new();
+        let mut srv = ServerRandomObfs::new(&psk);
+        let sid = 99u64;
+
+        // Advance both directions well past the start of the replay window.
+        for i in 1..=1200u64 {
+            let cwire = ctx
+                .seal(
+                    &client,
+                    Direction::ClientToServer,
+                    format!("c{i}").as_bytes(),
+                )
+                .unwrap();
+            assert!(srv.open(addr(1000), &cwire).is_some());
+            srv.bind_session(addr(1000), sid);
+            let swire = srv
+                .seal(addr(1000), sid, format!("s{i}").as_bytes())
+                .unwrap();
+            assert_eq!(
+                crx.open(&client, Direction::ServerToClient, &swire)
+                    .unwrap(),
+                format!("s{i}").as_bytes()
+            );
+        }
+
+        // NAT rebinding: client continues from a new source port; server TX must not restart at 1.
+        let cwire = ctx
+            .seal(&client, Direction::ClientToServer, b"after-rebind")
+            .unwrap();
+        assert_eq!(srv.open(addr(2000), &cwire).unwrap(), b"after-rebind");
+        srv.bind_session(addr(2000), sid);
+        let swire = srv.seal(addr(2000), sid, b"reply-after-rebind").unwrap();
+        assert_eq!(
+            crx.open(&client, Direction::ServerToClient, &swire)
+                .unwrap(),
+            b"reply-after-rebind"
+        );
+        // A restarted seq=1 reply would be rejected by the advanced client window.
+        let stale = client.seal(Direction::ServerToClient, 1, b"stale").unwrap();
+        assert!(crx
+            .open(&client, Direction::ServerToClient, &stale)
+            .is_none());
     }
 }

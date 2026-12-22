@@ -27,8 +27,8 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 
 pub use frame::{
-    derive_v2_keys, open_v2, open_v2_honey, seal_v2, CipherError, Direction, HoneyView,
-    SmallFramePolicy, V2Keys, OVERHEAD,
+    derive_v2_keys, open_v2, open_v2_honey, seal_v2, seal_v2_max_wire, CipherError, Direction,
+    HoneyView, SmallFramePolicy, V2Keys, OVERHEAD,
 };
 pub use model::{Corpus, WordModel};
 
@@ -125,6 +125,27 @@ impl LexisTextCipher {
 
     pub fn config(&self) -> &LexisCipherConfig {
         &self.config
+    }
+
+    /// Seal while keeping the encoded prose within `max_wire` bytes.
+    pub fn seal_frame_max_wire(
+        &self,
+        dir: Direction,
+        counter: u64,
+        window: u32,
+        plaintext: &[u8],
+        max_wire: usize,
+    ) -> Result<String, CipherError> {
+        seal_v2_max_wire(
+            &self.keys,
+            counter,
+            window,
+            dir,
+            plaintext,
+            self.config.max_expansion,
+            self.config.small_frame_policy,
+            max_wire,
+        )
     }
 }
 

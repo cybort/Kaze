@@ -241,11 +241,14 @@ impl Corpus {
 }
 
 /// Keyed word model over a `Corpus`: symbol <-> word permutation within equal-frequency groups.
+///
+/// `words` and `index` are shared via [`Arc`] so cloning a session codec is O(1) and never
+/// copies the 46k-entry vocabulary on the packet path.
 #[derive(Clone)]
 pub struct WordModel {
     pub corpus: Arc<Corpus>,
-    pub words: Vec<String>,
-    pub index: HashMap<String, usize>,
+    pub words: Arc<Vec<String>>,
+    pub index: Arc<HashMap<String, usize>>,
 }
 
 impl WordModel {
@@ -265,8 +268,8 @@ impl WordModel {
         }
         Self {
             corpus,
-            words,
-            index,
+            words: Arc::new(words),
+            index: Arc::new(index),
         }
     }
 
@@ -288,5 +291,21 @@ impl WordModel {
     #[inline]
     pub fn sig(&self) -> f64 {
         self.corpus.sig
+    }
+}
+
+#[cfg(test)]
+mod share_tests {
+    use super::*;
+
+    #[test]
+    fn keyed_model_clone_shares_vocabulary_tables() {
+        let corpus = Corpus::default_english();
+        let model = WordModel::keyed(corpus, &[0x42u8; 32]);
+        let cloned = model.clone();
+        assert_eq!(model.words.len(), 46701);
+        assert!(Arc::ptr_eq(&model.words, &cloned.words));
+        assert!(Arc::ptr_eq(&model.index, &cloned.index));
+        assert!(Arc::ptr_eq(&model.corpus, &cloned.corpus));
     }
 }

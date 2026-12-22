@@ -326,6 +326,71 @@ pub fn seal_v2(
     Ok(words.join(" "))
 }
 
+/// Seal and, if needed, shrink padding so the encoded prose fits in `max_wire` bytes.
+///
+/// Honey/expansion pad is reduced only when the natural encoding would exceed the path
+/// budget. Word-length variance is handled by retrying with less pad; decode is unchanged.
+pub fn seal_v2_max_wire(
+    keys: &V2Keys,
+    counter: u64,
+    window: u32,
+    dir: Direction,
+    plaintext: &[u8],
+    max_expansion: f64,
+    policy: SmallFramePolicy,
+    max_wire: usize,
+) -> Result<String, CipherError> {
+    if plaintext.len() > 0xffff {
+        return Err(CipherError::FrameTooLarge);
+    }
+    if counter < 1 {
+        return Err(CipherError::BadCounter);
+    }
+    let mut raw_pad = pad_length(keys, counter, dir, plaintext.len(), max_expansion, policy);
+    loop {
+        let pad = bb_align(
+            keys.model.mu(),
+            keys.model.sig(),
+            plaintext.len() + OVERHEAD,
+            raw_pad,
+        )
+        .map_err(CipherError::EncodeFailed)?;
+        let tweak = tweak_of(counter, dir, window, keys.gen);
+        let mut inner = vec![0u8; plaintext.len() + pad + OVERHEAD];
+        inner[..plaintext.len()].copy_from_slice(plaintext);
+        if pad > 0 {
+            let mut h = Sha256::new();
+            h.update(keys.pad_key);
+            h.update([0x70]);
+            h.update(tweak);
+            let fill = h.finalize();
+            for i in 0..pad {
+                inner[plaintext.len() + i] = fill[i % 32] ^ ((i >> 5) as u8);
+            }
+        }
+        let mn_off = plaintext.len() + pad;
+        inner[mn_off..mn_off + 16].copy_from_slice(&keys.mnemonic);
+        let field = encode_len_field(plaintext.len(), plaintext.len() + pad);
+        inner[mn_off + 16] = (field >> 8) as u8;
+        inner[mn_off + 17] = (field & 0xff) as u8;
+        let cipher = hctr2_encrypt(&keys.perm, &tweak, &inner);
+        let mut ts = TailStream::new(keys, counter, dir, window, &cipher);
+        let mut gen_byte = || ts.next_byte();
+        let words =
+            bb_seal(&keys.model, &cipher, &mut gen_byte).map_err(CipherError::EncodeFailed)?;
+        let prose = words.join(" ");
+        if prose.len() <= max_wire {
+            return Ok(prose);
+        }
+        if raw_pad == 0 {
+            return Err(CipherError::EncodeFailed(
+                "encoded text frame exceeds path MTU",
+            ));
+        }
+        raw_pad = raw_pad.saturating_sub(((prose.len() - max_wire) / 8).max(1));
+    }
+}
+
 pub fn open_v2(
     keys: &V2Keys,
     counter: u64,

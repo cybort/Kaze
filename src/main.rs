@@ -17,8 +17,8 @@ use tokio::sync::{mpsc, Mutex};
 use kaze::config::{FecHarqConfig, KazeConfig};
 use kaze::control::PathMemoryStore;
 use kaze::obfs::{
-    Direction, ObfsMode, RandomObfsCodec, RandomPeerState, ServerRandomObfs, TextObfsCodec,
-    TextPeerState,
+    obfs_mtu_reserve, udp_payload_budget, Direction, ObfsMode, ObfsPeerId, RandomObfsCodec,
+    RandomPeerState, ServerRandomObfs, ServerTextObfs, TextObfsCodec, TextPeerState,
 };
 use kaze::session::KazeSession;
 use kaze::socks5;
@@ -193,29 +193,6 @@ fn resolve_obfs_arg(cli_obfs: Option<String>) -> Result<ObfsMode, String> {
     ObfsMode::parse(&raw)
 }
 
-struct ServerTextObfs {
-    codec: TextObfsCodec,
-    peers: HashMap<(usize, SocketAddr), TextPeerState>,
-}
-
-impl ServerTextObfs {
-    fn new(psk: &[u8]) -> Self {
-        Self {
-            codec: TextObfsCodec::from_kaze_psk(psk),
-            peers: HashMap::new(),
-        }
-    }
-
-    fn peer_mut(&mut self, addr: (usize, SocketAddr)) -> &mut TextPeerState {
-        if self.peers.len() >= 4096 && !self.peers.contains_key(&addr) {
-            if let Some(evict) = self.peers.keys().next().copied() {
-                self.peers.remove(&evict);
-            }
-        }
-        self.peers.entry(addr).or_default()
-    }
-}
-
 struct ClientTextObfs {
     codec: Arc<TextObfsCodec>,
     tx_peers: HashMap<String, TextPeerState>,
@@ -228,41 +205,41 @@ enum ServerUdpObfs {
 }
 
 impl ServerUdpObfs {
-    fn from_mode(mode: ObfsMode, psk: &[u8]) -> Option<Self> {
+    fn from_mode(mode: ObfsMode, psk: &[u8], max_wire: usize) -> Option<Self> {
         match mode {
             ObfsMode::None => None,
-            ObfsMode::Text => Some(Self::Text(ServerTextObfs::new(psk))),
-            ObfsMode::Random => Some(Self::Random(ServerRandomObfs::new(psk))),
+            ObfsMode::Text => {
+                let mut t = ServerTextObfs::new(psk);
+                t.set_max_wire(max_wire);
+                Some(Self::Text(t))
+            }
+            ObfsMode::Random => {
+                let mut r = ServerRandomObfs::new(psk);
+                r.set_max_wire(max_wire);
+                Some(Self::Random(r))
+            }
         }
     }
 
     /// De-obfuscate one datagram from `peer`; `None` means silently drop.
-    fn open(&mut self, peer: (usize, SocketAddr), wire: &[u8]) -> Option<Vec<u8>> {
+    fn open(&mut self, peer: ObfsPeerId, wire: &[u8]) -> Option<Vec<u8>> {
         match self {
-            Self::Text(t) => {
-                let codec = t.codec.clone();
-                t.peer_mut(peer)
-                    .open(&codec, Direction::ClientToServer, wire)
-            }
+            Self::Text(t) => t.open(peer, wire),
             Self::Random(r) => r.open(peer, wire),
         }
     }
 
+    fn bind_session(&mut self, peer: ObfsPeerId, session_id: u64) {
+        if let Self::Random(r) = self {
+            r.bind_session(peer, session_id);
+        }
+    }
+
     /// Obfuscate one outgoing datagram towards `peer`.
-    fn seal(&mut self, peer: (usize, SocketAddr), pkt: &[u8]) -> Option<Vec<u8>> {
+    fn seal(&mut self, peer: ObfsPeerId, session_id: u64, pkt: &[u8]) -> Option<Vec<u8>> {
         match self {
-            Self::Text(t) => {
-                let codec = t.codec.clone();
-                t.peer_mut(peer)
-                    .seal(&codec, Direction::ServerToClient, pkt)
-                    .ok()
-            }
-            Self::Random(r) => {
-                let codec = r.codec.clone();
-                r.peer_mut(peer)
-                    .seal(&codec, Direction::ServerToClient, pkt)
-                    .ok()
-            }
+            Self::Text(t) => t.seal(peer, pkt),
+            Self::Random(r) => r.seal(peer, session_id, pkt),
         }
     }
 }
@@ -277,13 +254,15 @@ enum ClientUdpObfs {
 }
 
 impl ClientUdpObfs {
-    fn from_mode(mode: ObfsMode, psk: &[u8]) -> Option<Self> {
+    fn from_mode(mode: ObfsMode, psk: &[u8], max_wire: usize) -> Option<Self> {
         match mode {
             ObfsMode::None => None,
             ObfsMode::Text => {
                 eprintln!("[kaze] client text obfuscation enabled (lexis bb-k-v4s)");
+                let mut codec = TextObfsCodec::from_kaze_psk(psk);
+                codec.set_max_wire(max_wire);
                 Some(Self::Text(ClientTextObfs {
-                    codec: Arc::new(TextObfsCodec::from_kaze_psk(psk)),
+                    codec: Arc::new(codec),
                     tx_peers: HashMap::new(),
                 }))
             }
@@ -291,8 +270,10 @@ impl ClientUdpObfs {
                 eprintln!(
                     "[kaze] client random obfuscation enabled (chacha20-poly1305 random wire)"
                 );
+                let mut codec = RandomObfsCodec::from_kaze_psk(psk);
+                codec.set_max_wire(max_wire);
                 Some(Self::Random {
-                    codec: Arc::new(RandomObfsCodec::from_kaze_psk(psk)),
+                    codec: Arc::new(codec),
                     tx_peers: HashMap::new(),
                 })
             }
@@ -586,7 +567,7 @@ async fn sidecar(transport: &str, tx: mpsc::Sender<(String, Vec<u8>)>) -> Result
         map.insert(pid.clone(), sock.clone());
         let tx = tx.clone();
         tokio::spawn(async move {
-            let mut buf = [0; 4096];
+            let mut buf = [0; 16384];
             loop {
                 match sock.recv(&mut buf).await {
                     Ok(n) => {
@@ -642,8 +623,12 @@ async fn run_server(
             obfs.as_str()
         ));
     }
-    let mut text_obfs = ServerUdpObfs::from_mode(obfs, &psk);
-    let mut cfg = build_config(psk, tier, max_mbps)?;
+    let mut cfg = build_config(psk.clone(), tier, max_mbps)?;
+    let udp_budget = udp_payload_budget(cfg.mtu.outer_pmtu, cfg.mtu.ip_header_bytes);
+    if obfs.is_enabled() {
+        cfg.mtu.obfs_reserve_bytes = obfs_mtu_reserve(obfs, &psk, udp_budget);
+    }
+    let mut text_obfs = ServerUdpObfs::from_mode(obfs, &psk, udp_budget);
     let (side_tx, mut side_rx) = mpsc::channel(512);
     let backend = sidecar(&transport, side_tx).await?;
     cfg.carrier.allow_faketcp = !backend.is_empty();
@@ -864,12 +849,26 @@ async fn run_server(
                 }
             }
             Some((side_id,frame))=side_rx.recv()=>{
-                let pkt=&frame[..];
                 let now=mono_secs(origin);
+                let decoded_side;
+                let pkt: &[u8] = if let Some(ref mut tobfs) = text_obfs {
+                    match tobfs.open(ObfsPeerId::Path(side_id.clone()), &frame) {
+                        Some(pt) => {
+                            decoded_side = pt;
+                            decoded_side.as_slice()
+                        }
+                        None => continue,
+                    }
+                } else {
+                    frame.as_slice()
+                };
                 if let Ok(h)=SessionHeader::unpack(pkt){
                     if let Some(st)=sessions.get_mut(&h.session_id){
                         if !st.session.handshake_complete {continue;}
                         if !st.session.carriers.contains_key(&side_id){st.session.attach_carrier(side_id.clone(),"faketcp".into());}
+                        if let Some(ref mut tobfs) = text_obfs {
+                            tobfs.bind_session(ObfsPeerId::Path(side_id.clone()), h.session_id);
+                        }
                         if st.session.on_packet(pkt,&side_id,now){
                             flush_server_session(st,&udp,&server_fakes,&mut text_obfs,tun.as_deref(),target.as_deref(),allow_dial,now).await;
                         }
@@ -879,9 +878,10 @@ async fn run_server(
             Some((index,remote,raw)) = udp.rx.recv() => {
                 {
                     let peer=(index,remote);
+                    let obfs_peer = ObfsPeerId::udp(index, remote);
                     let decoded_raw;
                     let pkt: &[u8] = if let Some(ref mut tobfs) = text_obfs {
-                        match tobfs.open(peer, &raw) {
+                        match tobfs.open(obfs_peer.clone(), &raw) {
                             Some(pt) => {
                                 decoded_raw = pt;
                                 decoded_raw.as_slice()
@@ -942,6 +942,9 @@ async fn run_server(
                                 st.session.attach_carrier(pid.clone(), "udp".into());
                                 pid
                             };
+                            if let Some(ref mut tobfs) = text_obfs {
+                                tobfs.bind_session(obfs_peer.clone(), sid);
+                            }
                             if !st.session.on_packet(pkt, &pid, now){
                                 if !known{
                                     st.addr_paths.remove(&peer);
@@ -1152,16 +1155,30 @@ async fn flush_server_session(
                 let _ = tx.send(pkt).await;
             }
         } else if pid.starts_with("fake-") {
+            let wire = if let Some(tobfs) = text_obfs.as_mut() {
+                match tobfs.seal(ObfsPeerId::Path(pid.clone()), st.session.session_id, &pkt) {
+                    Some(w) => {
+                        st.session.charge_obfs_expansion(pkt.len(), w.len(), now);
+                        w
+                    }
+                    None => continue,
+                }
+            } else {
+                pkt
+            };
             if let Some(ft) = server_fakes.get(&pid) {
                 if let Some(addr) = st.path_addrs.get(&pid) {
-                    let _ = ft.send_frame(addr.1, &pkt).await;
+                    let _ = ft.send_frame(addr.1, &wire).await;
                 }
             } else if let Some(socket) = st.backend.get(&pid) {
-                let _ = socket.send(&pkt).await;
+                let _ = socket.send(&wire).await;
             }
         } else if let Some(addr) = st.path_addrs.get(&pid) {
             if let Some(tobfs) = text_obfs.as_mut() {
-                if let Some(wire) = tobfs.seal(*addr, &pkt) {
+                if let Some(wire) =
+                    tobfs.seal(ObfsPeerId::udp(addr.0, addr.1), st.session.session_id, &pkt)
+                {
+                    st.session.charge_obfs_expansion(pkt.len(), wire.len(), now);
                     udp.reply(addr, &wire).await;
                 }
             } else {
@@ -1215,8 +1232,13 @@ async fn run_client(
             obfs.as_str()
         ));
     }
-    let mut client_text_obfs = ClientUdpObfs::from_mode(obfs, &psk);
-    let mut cfg = build_config(psk, tier, max_mbps)?;
+    let mut cfg = build_config(psk.clone(), tier, max_mbps)?;
+    let udp_budget = udp_payload_budget(cfg.mtu.outer_pmtu, cfg.mtu.ip_header_bytes);
+    if obfs.is_enabled() {
+        cfg.mtu.obfs_reserve_bytes = obfs_mtu_reserve(obfs, &psk, udp_budget);
+    }
+    let mut client_text_obfs = ClientUdpObfs::from_mode(obfs, &psk, udp_budget);
+    let mut sidecar_rx: HashMap<String, ClientRxObfs> = HashMap::new();
     let (udp_in_tx, mut udp_in_rx) = mpsc::channel::<(String, Vec<u8>)>(512);
     let backend = sidecar(&transport, udp_in_tx.clone()).await?;
     cfg.carrier.allow_faketcp = !backend.is_empty();
@@ -1433,6 +1455,7 @@ async fn run_client(
         &fake_remotes,
         tls_out_tx.as_ref(),
         &mut client_text_obfs,
+        now0,
     )
     .await;
 
@@ -1453,13 +1476,14 @@ async fn run_client(
         tokio::select! {
             Some((pid, pkt)) = udp_in_rx.recv() => {
                 let now = mono_secs(origin);
+                let Some(pkt) = decode_client_path_packet(&pid, pkt, &mut sidecar_rx, client_text_obfs.as_ref()) else { continue; };
                 if session.on_packet(&pkt,&pid,now) && !session.handshake_complete{init_pid=pid.clone();}
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             Some(pkt) = tls_in_rx.recv() => {
                 let now = mono_secs(origin);
                 session.on_packet(&pkt, "tls", now);
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             _ = retry_int.tick() => {
                 let now = mono_secs(origin);
@@ -1469,7 +1493,7 @@ async fn run_client(
                     let next=if fallback{"tls"}else if !candidates.is_empty() && session.response.is_none(){retry+=1;&candidates[retry%candidates.len()]}else{&init_pid};
                     session.send_hello(next, now);
                 }
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
         }
     }
@@ -1610,20 +1634,21 @@ async fn run_client(
         tokio::select! {
             Some((pid, pkt)) = udp_in_rx.recv() => {
                 let now = mono_secs(origin);
+                let Some(pkt) = decode_client_path_packet(&pid, pkt, &mut sidecar_rx, client_text_obfs.as_ref()) else { continue; };
                 session.on_packet(&pkt,&pid,now);
                 drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             Some(pkt) = tls_in_rx.recv() => {
                 let now = mono_secs(origin);
                 session.on_packet(&pkt, "tls", now);
                 drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             Some(ip_pkt) = tun_rx.recv() => {
                 let now = mono_secs(origin);
                 session.send_datagram(&ip_pkt, now, None);
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             Some(conn) = new_tcp_rx.recv(), if pending.is_none() => {
                 let now = mono_secs(origin);
@@ -1635,12 +1660,13 @@ async fn run_client(
                 });
                 pending=Some(StreamEvent::Data(conn.stream_id,conn.init_cmd));retry_event(&mut session,&mut pending,now);
                 spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone());
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             Some(ev) = stream_ev_rx.recv(), if pending.is_none() => {
+                let now = mono_secs(origin);
                 pending=Some(ev);
-                retry_event(&mut session,&mut pending,mono_secs(origin));
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                retry_event(&mut session,&mut pending,now);
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             _ = bench_tick.tick(), if bench => {
                 let now = mono_secs(origin);
@@ -1653,7 +1679,7 @@ async fn run_client(
                     if session.send_datagram(&payload, now, path) {
                         accepted+=1;bench_sent.insert(bench_seq, now);
                     }
-                    flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                    flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
                 }
             }
             _ = tick_ms_int.tick() => {
@@ -1724,7 +1750,7 @@ async fn run_client(
                     }
                 }
                 drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             _ = tick_sec_int.tick() => {
                 let now = mono_secs(origin);
@@ -1734,13 +1760,13 @@ async fn run_client(
                     last_score = now;
                     eprintln!("[kaze] {}", session.metrics.snapshot_json());
                 }
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             _ = tick_10s_int.tick() => {
                 let now = mono_secs(origin);
                 let _ = session.tick_10sec(now, now-session.last_rx>session.cfg.keepalive_s*2.0);
                 if now-last_save>=10.0{session.save_path_memory(&server, &net_fp, wall_secs());last_save=now;}
-                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs).await;
+                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             _ = tokio::signal::ctrl_c() => {
                 session.save_path_memory(&server, &net_fp, wall_secs());
@@ -1843,6 +1869,24 @@ async fn drain_client_rx(
     }
 }
 
+fn decode_client_path_packet(
+    pid: &str,
+    pkt: Vec<u8>,
+    sidecar_rx: &mut HashMap<String, ClientRxObfs>,
+    obfs: Option<&ClientUdpObfs>,
+) -> Option<Vec<u8>> {
+    if !pid.starts_with("fake-") {
+        return Some(pkt);
+    }
+    let Some(obfs) = obfs else {
+        return Some(pkt);
+    };
+    let dec = sidecar_rx
+        .entry(pid.to_string())
+        .or_insert_with(|| obfs.rx_decoder());
+    dec.open(&pkt)
+}
+
 async fn flush_client_outbox(
     session: &mut KazeSession,
     udp_sockets: &HashMap<String, Arc<UdpSocket>>,
@@ -1850,6 +1894,7 @@ async fn flush_client_outbox(
     fake_remotes: &HashMap<String, SocketAddr>,
     tls_out: Option<&mpsc::Sender<Vec<u8>>>,
     text_obfs: &mut Option<ClientUdpObfs>,
+    now: f64,
 ) {
     while let Some((pid, pkt)) = session.outbox.pop_front() {
         if pid == "tls" {
@@ -1863,6 +1908,7 @@ async fn flush_client_outbox(
         } else if let Some(sock) = udp_sockets.get(&pid) {
             if let Some(tobfs) = text_obfs.as_mut() {
                 if let Some(wire) = tobfs.seal(&pid, &pkt) {
+                    session.charge_obfs_expansion(pkt.len(), wire.len(), now);
                     let _ = sock.send(&wire).await;
                 }
             } else {
