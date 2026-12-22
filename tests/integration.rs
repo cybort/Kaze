@@ -450,3 +450,231 @@ fn vector_backend_is_reported() {
     let name = kaze::vector::backend();
     assert!(matches!(name, "avx512bw" | "avx2" | "neon" | "scalar"));
 }
+
+#[test]
+fn text_obfs_kaze_session_end_to_end_and_wrong_psk_isolation() {
+    use kaze::obfs::{Direction, TextObfsCodec, TextPeerState};
+
+    let psk = vec![0x9du8; 32];
+    let wrong_psk = vec![0x42u8; 32];
+
+    let cfg_c = KazeConfig::new(psk.clone()).unwrap();
+    let cfg_s = KazeConfig::new(psk.clone()).unwrap();
+    let mut client = KazeSession::new(true, cfg_c, None, cap::ALL, true, None);
+    let mut server = KazeSession::new(false, cfg_s, Some(client.session_id), cap::ALL, true, None);
+    client.attach_carrier("udp-0".into(), "udp".into());
+    server.attach_carrier("udp-0".into(), "udp".into());
+
+    let codec_c = TextObfsCodec::from_kaze_psk(&psk);
+    let codec_s = TextObfsCodec::from_kaze_psk(&psk);
+    let wrong_codec = TextObfsCodec::from_kaze_psk(&wrong_psk);
+
+    let mut c_state = TextPeerState::new();
+    let mut s_state = TextPeerState::new();
+    let mut wire_packets = 0usize;
+
+    let pump_text = |from: &mut KazeSession,
+                     to: &mut KazeSession,
+                     dir: Direction,
+                     tx_codec: &TextObfsCodec,
+                     rx_codec: &TextObfsCodec,
+                     tx_st: &mut TextPeerState,
+                     rx_st: &mut TextPeerState,
+                     now: f64,
+                     wire_count: &mut usize| {
+        while let Some((pid, pkt)) = from.outbox.pop_front() {
+            let wire = tx_st.seal(tx_codec, dir, &pkt).expect("text seal");
+            *wire_count += 1;
+            // Every packet on the wire must be pure lowercase English prose with no KZ magic header
+            assert!(wire.iter().all(|b| b.is_ascii_lowercase() || *b == b' '));
+            assert!(!wire.starts_with(b"KZ"));
+
+            // Wrong PSK must never authenticate, and honey decrypt must never panic
+            let mut tmp_wrong = TextPeerState::new();
+            assert!(tmp_wrong.open(&wrong_codec, dir, &wire).is_none());
+            let hv = wrong_codec.open_honey(dir, 1, &wire);
+            assert!(hv.format_valid);
+
+            let plain = rx_st
+                .open(rx_codec, dir, &wire)
+                .expect("text open with matching PSK");
+            assert_eq!(plain, pkt);
+            to.on_packet(&plain, &pid, now);
+        }
+    };
+
+    let mut now = 100.0;
+    client.send_hello("udp-0", now);
+    for _ in 0..6 {
+        now += 0.02;
+        pump_text(
+            &mut client,
+            &mut server,
+            Direction::ClientToServer,
+            &codec_c,
+            &codec_s,
+            &mut c_state,
+            &mut s_state,
+            now,
+            &mut wire_packets,
+        );
+        pump_text(
+            &mut server,
+            &mut client,
+            Direction::ServerToClient,
+            &codec_s,
+            &codec_c,
+            &mut s_state,
+            &mut c_state,
+            now,
+            &mut wire_packets,
+        );
+    }
+    assert!(client.handshake_complete);
+    assert!(server.handshake_complete);
+
+    // Bidirectional datagram + ordered stream delivery over text-obfs wire
+    let dgram = b"kaze-text-obfs-datagram-payload".to_vec();
+    assert!(client.send_datagram(&dgram, now, None));
+    assert!(client.send_stream(1, b"hello stream over lexis text mode", now));
+    now += 0.02;
+    pump_text(
+        &mut client,
+        &mut server,
+        Direction::ClientToServer,
+        &codec_c,
+        &codec_s,
+        &mut c_state,
+        &mut s_state,
+        now,
+        &mut wire_packets,
+    );
+    assert_eq!(server.delivered_datagrams.pop_front().unwrap(), dgram);
+    let mut stream_bytes = Vec::new();
+    while let Some(b) = server
+        .delivered_stream_data
+        .get_mut(&1)
+        .and_then(|q| q.pop_front())
+    {
+        stream_bytes.push(b);
+    }
+    assert_eq!(stream_bytes, b"hello stream over lexis text mode");
+    assert!(wire_packets >= 5);
+}
+
+#[test]
+fn random_obfs_kaze_session_end_to_end_and_wrong_psk_isolation() {
+    use kaze::obfs::{
+        Direction, RandomObfsCodec, RandomPeerState, RANDOM_MIN_WIRE, RANDOM_PAD_MAX,
+    };
+
+    let psk = vec![0x3cu8; 32];
+    let wrong_psk = vec![0x42u8; 32];
+
+    let cfg_c = KazeConfig::new(psk.clone()).unwrap();
+    let cfg_s = KazeConfig::new(psk.clone()).unwrap();
+    let mut client = KazeSession::new(true, cfg_c, None, cap::ALL, true, None);
+    let mut server = KazeSession::new(false, cfg_s, Some(client.session_id), cap::ALL, true, None);
+    client.attach_carrier("udp-0".into(), "udp".into());
+    server.attach_carrier("udp-0".into(), "udp".into());
+
+    let codec_c = RandomObfsCodec::from_kaze_psk(&psk);
+    let codec_s = RandomObfsCodec::from_kaze_psk(&psk);
+    let wrong_codec = RandomObfsCodec::from_kaze_psk(&wrong_psk);
+
+    let mut c_state = RandomPeerState::new();
+    let mut s_state = RandomPeerState::new();
+    let mut wire_packets = 0usize;
+
+    let pump_random = |from: &mut KazeSession,
+                       to: &mut KazeSession,
+                       dir: Direction,
+                       tx_st: &mut RandomPeerState,
+                       rx_st: &mut RandomPeerState,
+                       now: f64,
+                       wire_count: &mut usize| {
+        while let Some((pid, pkt)) = from.outbox.pop_front() {
+            let (tx_codec, rx_codec) = if dir == Direction::ClientToServer {
+                (&codec_c, &codec_s)
+            } else {
+                (&codec_s, &codec_c)
+            };
+            let wire = tx_st.seal(tx_codec, dir, &pkt).expect("random seal");
+            *wire_count += 1;
+            // No plaintext Kaze header on the wire; length carries random padding.
+            assert!(!wire.starts_with(b"KZ"));
+            assert!(wire.len() >= RANDOM_MIN_WIRE + pkt.len());
+            assert!(wire.len() <= RANDOM_MIN_WIRE + pkt.len() + RANDOM_PAD_MAX);
+            assert!(!wire.windows(pkt.len()).any(|w| w == pkt.as_slice()));
+
+            // Wrong PSK and reflected direction are silently rejected.
+            let mut tmp_wrong = RandomPeerState::new();
+            assert!(tmp_wrong.open(&wrong_codec, dir, &wire).is_none());
+            let opposite = if dir == Direction::ClientToServer {
+                Direction::ServerToClient
+            } else {
+                Direction::ClientToServer
+            };
+            assert!(rx_codec.open_raw(opposite, &wire).is_none());
+
+            let plain = rx_st
+                .open(rx_codec, dir, &wire)
+                .expect("random open with matching PSK");
+            assert_eq!(plain, pkt);
+            // Replay of the same datagram is dropped.
+            assert!(rx_st.open(rx_codec, dir, &wire).is_none());
+            to.on_packet(&plain, &pid, now);
+        }
+    };
+
+    let mut now = 100.0;
+    client.send_hello("udp-0", now);
+    for _ in 0..6 {
+        now += 0.02;
+        pump_random(
+            &mut client,
+            &mut server,
+            Direction::ClientToServer,
+            &mut c_state,
+            &mut s_state,
+            now,
+            &mut wire_packets,
+        );
+        pump_random(
+            &mut server,
+            &mut client,
+            Direction::ServerToClient,
+            &mut s_state,
+            &mut c_state,
+            now,
+            &mut wire_packets,
+        );
+    }
+    assert!(client.handshake_complete);
+    assert!(server.handshake_complete);
+
+    let dgram = b"kaze-random-obfs-datagram-payload".to_vec();
+    assert!(client.send_datagram(&dgram, now, None));
+    assert!(client.send_stream(1, b"hello stream over random obfs mode", now));
+    now += 0.02;
+    pump_random(
+        &mut client,
+        &mut server,
+        Direction::ClientToServer,
+        &mut c_state,
+        &mut s_state,
+        now,
+        &mut wire_packets,
+    );
+    assert_eq!(server.delivered_datagrams.pop_front().unwrap(), dgram);
+    let mut stream_bytes = Vec::new();
+    while let Some(b) = server
+        .delivered_stream_data
+        .get_mut(&1)
+        .and_then(|q| q.pop_front())
+    {
+        stream_bytes.push(b);
+    }
+    assert_eq!(stream_bytes, b"hello stream over random obfs mode");
+    assert!(wire_packets >= 5);
+}

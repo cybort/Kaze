@@ -1,0 +1,12 @@
+[package]
+name = "lexis-text-cipher"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.89"
+description = "Pluggable natural-language honey-cipher encryption layer extracted from lexis-tunnel (HCTR2-AES256 + group-flat Zipf bits-back DTE)"
+
+[dependencies]
+hkdf = "0.12"
+rand = "0.8"
+sha2 = "0.10"
