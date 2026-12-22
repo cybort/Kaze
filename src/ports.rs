@@ -36,7 +36,7 @@ impl Ports {
                 sockets.push(sock.clone());
                 let tx = tx.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
+                    let mut buf = [0u8; 16384];
                     while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
                         if tx.send((i, peer, buf[..n].to_vec())).await.is_err() {
                             break;
@@ -93,7 +93,7 @@ pub async fn relay(bind: String, upstream: String, from: std::net::IpAddr) -> Re
         sockets.push(sock.clone());
         let tx = tx.clone();
         tokio::spawn(async move {
-            let mut buf = [0u8; 4097];
+            let mut buf = [0u8; 16385];
             while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
                 if tx.send((i, peer, buf[..n].to_vec())).await.is_err() {
                     break;
@@ -114,7 +114,7 @@ pub async fn relay(bind: String, upstream: String, from: std::net::IpAddr) -> Re
             packet=rx.recv()=>{
                 let Some((index,peer,raw))=packet else {break};
                 let n=raw.len();
-                if peer.ip()!=from||n>4096{continue}
+                if peer.ip()!=from||n>16384{continue}
                 if flows.len()>=256&&!flows.contains_key(&(index,peer)){continue}
                 let target = ups[if ups.len()==1 {0} else {index.min(ups.len()-1)}];
                 if let std::collections::hash_map::Entry::Vacant(slot)=flows.entry((index,peer)){
@@ -122,9 +122,9 @@ pub async fn relay(bind: String, upstream: String, from: std::net::IpAddr) -> Re
                     back.connect(target).await.map_err(|e|e.to_string())?;
                     let (src,dst)=(back.clone(),sockets[index].clone());
                     let task=tokio::spawn(async move{
-                        let mut b=[0;4097];
+                        let mut b=[0;16385];
                         while let Ok(n)=src.recv(&mut b).await{
-                            if n<=4096{let _=dst.send_to(&b[..n],peer).await;}
+                            if n<=16384{let _=dst.send_to(&b[..n],peer).await;}
                         }
                     });
                     slot.insert((back,Instant::now(),task));

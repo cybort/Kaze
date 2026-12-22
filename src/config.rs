@@ -148,6 +148,8 @@ pub struct MtuProbeConfig {
     pub size_probe_interval_s: f64,
     pub size_probe_max_per_min: usize,
     pub size_probe_jitter_ratio: f64,
+    /// Extra bytes reserved on the outer datagram for UDP obfuscation expansion.
+    pub obfs_reserve_bytes: usize,
 }
 
 impl Default for MtuProbeConfig {
@@ -156,6 +158,7 @@ impl Default for MtuProbeConfig {
             outer_pmtu: 1450,
             ip_header_bytes: 20,
             pad_reserve_bytes: 16,
+            obfs_reserve_bytes: 0,
             size_probe_enabled: true,
             size_probe_interval_s: 0.5,
             size_probe_max_per_min: 120,

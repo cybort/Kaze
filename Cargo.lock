@@ -402,6 +402,7 @@ dependencies = [
  "hex",
  "hkdf",
  "hmac",
+ "lexis-text-cipher",
  "libc",
  "rand",
  "rustls-pemfile",
@@ -413,6 +414,15 @@ dependencies = [
  "tokio",
  "windows-sys 0.59.0",
  "x25519-dalek",
+]
+
+[[package]]
+name = "lexis-text-cipher"
+version = "0.1.0"
+dependencies = [
+ "hkdf",
+ "rand",
+ "sha2",
 ]
 
 [[package]]

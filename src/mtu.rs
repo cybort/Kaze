@@ -25,6 +25,7 @@ pub struct MtuBudget {
     pub pad_reserve: usize,
     pub fec_header: usize,
     pub bearer_header: usize,
+    pub obfs_reserve: usize,
 }
 
 impl MtuBudget {
@@ -46,19 +47,49 @@ impl MtuBudget {
             // +4B datagram tx_seq + 2B length prefix (exact match with Kaze v2)
             fec_header: FEC_HEADER_SIZE + 6,
             bearer_header: BEARER_HEADER_SIZE,
+            obfs_reserve: 0,
         };
-        if budget.max_inner_payload_bytes() < 256 {
+        budget.finish(outer_pmtu)
+    }
+
+    pub fn compute_with_obfs(
+        carrier_type: &str,
+        outer_pmtu: usize,
+        ip_header: usize,
+        pad_reserve: usize,
+        obfs_reserve: usize,
+    ) -> Result<Self, String> {
+        let carrier_header = carrier_overhead_bytes(carrier_type)?;
+        let budget = Self {
+            carrier_type: carrier_type.to_string(),
+            outer_pmtu,
+            ip_header,
+            carrier_header,
+            session_header: SESSION_HEADER_SIZE,
+            aead_tag: AEAD_TAG_SIZE,
+            pad_reserve,
+            fec_header: FEC_HEADER_SIZE + 6,
+            bearer_header: BEARER_HEADER_SIZE,
+            obfs_reserve,
+        };
+        budget.finish(outer_pmtu)
+    }
+
+    fn finish(self, outer_pmtu: usize) -> Result<Self, String> {
+        let min_inner = if self.obfs_reserve > 0 { 64 } else { 256 };
+        if self.max_inner_payload_bytes() < min_inner {
             return Err(format!(
                 "outer_pmtu={outer_pmtu} leaves insufficient inner payload ({}B)",
-                budget.max_inner_payload_bytes()
+                self.max_inner_payload_bytes()
             ));
         }
-        Ok(budget)
+        Ok(self)
     }
 
     pub fn max_outer_datagram(&self) -> usize {
         self.outer_pmtu
             .saturating_sub(self.ip_header + self.carrier_header)
+            .saturating_sub(self.obfs_reserve)
     }
 
     pub fn max_fec_symbol_bytes(&self) -> usize {

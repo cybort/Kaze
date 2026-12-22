@@ -16,3 +16,8 @@ components and are not distributed by this repository.
 The Rust port is based on the supplied kaze-rs sources. Third-party Rust
 crates retain their own licenses. Binary distributions include the Cargo
 dependency list and available license texts under THIRD-PARTY.
+
+The `--obfs text` mode embeds the `lexis-text-cipher` English vocabulary
+(FrequencyWords / OpenSubtitles 2018, CC BY-SA 4.0). Release archives include
+`THIRD-PARTY/lexis-text-cipher-<version>/VOCAB-NOTICE.md` and
+`VOCAB-LICENSE.txt` alongside the crate license.

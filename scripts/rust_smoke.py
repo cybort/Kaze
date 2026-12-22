@@ -182,6 +182,82 @@ def faketcp_smoke():
     os.environ.pop("KAZE_FAKETCP_USERSPACE", None)
 
 
+
+def text_obfs_smoke():
+    # 1) Bench echo over --obfs text (reusing KAZE_PSK)
+    addr = endpoint()
+    srv = [exe, "server", "--bind", addr, "--obfs", "text"]
+    cli = [exe, "client", "--server", addr, "--obfs", "text", "--paths", "1",
+           "--bench", "--seconds", "2", "--mbps", "0.15", "--size", "400"]
+    with process(srv):
+        time.sleep(0.5)
+        out = subprocess.run(cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+        print(out.stderr.decode(), file=sys.stderr)
+        out.check_returncode()
+        assert b"lexis bb-k-v4s" in out.stderr
+        result = json.loads(out.stdout)
+        print("text bench:", result, flush=True)
+        assert result["received"] > 0 and result["loss_pct"] < 5
+
+    # 2) TCP relay over --obfs text
+    addr2, local = endpoint(), endpoint()
+    target = "127.0.0.1:" + str(port)
+    srv2 = [exe, "server", "--bind", addr2, "--obfs", "text", "--target", target]
+    cli2 = [exe, "client", "--server", addr2, "--obfs", "text", "--paths", "1", "--listen", local]
+    with process(srv2):
+        time.sleep(0.5)
+        with process(cli2), connect(local) as s:
+            payload = os.urandom(64 * 1024)
+            s.sendall(payload)
+            s.shutdown(socket.SHUT_WR)
+            assert exact(s, len(payload)) == payload
+            assert not s.recv(1)
+    print("text relay OK", flush=True)
+
+    # 3) Bench echo over --obfs random (via KAZE_OBFS env, reusing KAZE_PSK)
+    addr3 = endpoint()
+    env_rand = dict(os.environ, KAZE_OBFS="RAND")
+    srv3 = [exe, "server", "--bind", addr3]
+    cli3 = [exe, "client", "--server", addr3, "--paths", "1",
+            "--bench", "--seconds", "2", "--mbps", "0.5", "--size", "800"]
+    with process(srv3, env=env_rand):
+        time.sleep(0.5)
+        out = subprocess.run(cli3, env=env_rand, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=25)
+        print(out.stderr.decode(), file=sys.stderr)
+        out.check_returncode()
+        assert b"random obfuscation enabled" in out.stderr
+        result = json.loads(out.stdout)
+        print("random bench:", result, flush=True)
+        assert result["received"] > 0 and result["loss_pct"] < 5
+
+    # 4) TCP relay over --obfs random (multiple paths)
+    addr4, local4 = endpoint(), endpoint()
+    srv4 = [exe, "server", "--bind", addr4, "--obfs", "random", "--target", target]
+    cli4 = [exe, "client", "--server", addr4, "--obfs", "Random", "--paths", "2", "--listen", local4]
+    with process(srv4):
+        time.sleep(0.5)
+        with process(cli4), connect(local4) as s:
+            payload = os.urandom(256 * 1024)
+            s.sendall(payload)
+            s.shutdown(socket.SHUT_WR)
+            assert exact(s, len(payload)) == payload
+            assert not s.recv(1)
+    print("random relay OK", flush=True)
+
+    # 5) --obfs random with a non-UDP transport must fail fast
+    bad = subprocess.run(
+        [exe, "client", "--server", "127.0.0.1:9", "--transport", "tls", "--obfs", "random"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+    )
+    assert bad.returncode != 0 and b"--obfs random currently requires --transport udp" in bad.stderr, bad.stderr
+
+    # 6) Unknown --obfs value must fail fast
+    bad = subprocess.run(
+        [exe, "client", "--server", "127.0.0.1:9", "--obfs", "unknown-obfs"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10,
+    )
+    assert bad.returncode != 0 and b"unknown --obfs mode" in bad.stderr, bad.stderr
+
 def socks_auth_smoke():
     addr, local = endpoint(), endpoint()
     srv = [exe, "server", "--bind", addr, "--allow-dial"]
@@ -250,6 +326,7 @@ with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Mirror) as service:
     bench("range")
     bench("middle")
     bench("middle-range")
+    text_obfs_smoke()
     if len(sys.argv) == 5:
         bench("tls")
         bench("tls", "firefox")

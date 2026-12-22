@@ -80,6 +80,46 @@ UDP、QUIC、TLS 和 fake-TCP 都支持 1–16 个连续端口。路径数取端
 
 `KAZE_STRIPE_SIZE` 可设为 64–256，默认 128。数据立即发送，条带填满、切换路径或空闲 12 ms 后的下一次调度发送修复包。超过 128 包时按奇偶序号分两组。每组按测得丢包率 p 计算 ceil(k × p / (1 − p))；p 为 0 时仍保留 1 个修复包，其余情况限制在 1–64 包，并受发送预算约束。接收端在每组独立恢复，冗余不足时保留 SACK 重传。TCP/TLS 不附加流修复包。启动日志显示 RS 运算内核，依次检测 x86-64 AVX-512BW、AVX2 或 ARM64 NEON，其余使用标量实现。
 
+
+### UDP 线路混淆模式（`--obfs <none|text|random>`）
+
+`kaze server` 与 `kaze client` 均支持 `--obfs <none|text|random>`（或环境变量 `KAZE_OBFS`，大小写不敏感，默认 `none`）。两种混淆模式都只作用于 `--transport udp`，与其他传输组合时会直接报错退出；二者都通过域分离 HKDF-SHA256 复用既有 `KAZE_PSK`，无需配置第二套密钥，且彼此严格域分离（`text` 使用 salt `kaze-text-obfs-v1`，`random` 使用 salt `kaze-random-obfs-v1`）。
+
+| 模式 | 别名 | 线路外观 | 定位 |
+|---|---|---|---|
+| `none` | `off` | 原始 Kaze 二进制帧（明文 `KZ` 魔数与会话头） | 默认，不做外形混淆 |
+| `text` | `lexis` | 纯小写英文单词序列 | 伪装成自然语言文本，保留词频、统计不可区分与 honey-cipher 特性 |
+| `random` | `rand` | 均匀随机字节串，长度带随机填充 | 纯随机混淆，无可识别协议特征，抵抗按包长识别 |
+
+#### 纯随机混淆模式（`--obfs random`）
+
+```bash
+./kaze server --bind 127.0.0.1:9000 --obfs random --target 127.0.0.1:8000
+KAZE_OBFS=random ./kaze client --server 127.0.0.1:9000 --listen 127.0.0.1:8080 --paths 1
+```
+
+- **密钥派生**：以 `kaze-random-obfs-v1` 为 salt 对 `KAZE_PSK` 做 HKDF-SHA256，派生客户端→服务端与服务端→客户端两个独立方向子密钥。每个报文携带 16 字节随机 salt，再由方向子密钥与该 salt 派生本次报文的 ChaCha20-Poly1305 密钥与 nonce，方向字节与 salt 同时作为 AAD。
+- **零明文头**：线路格式为 `[16B 随机 salt][密文 || 16B 认证标签]`，没有 `KZ` 魔数、明文计数器或明文长度字段；salt、密文与标签整体与均匀随机字节串不可区分。
+- **随机长度填充**：加密内部为 `[u16_be payload_len][u64_be seq][payload][随机填充]`，填充长度在 0..=255 字节内均匀随机（接近 16384 字节接收缓冲上限时自动缩短，保证数据报不超过接收缓冲）。
+- **防重放与乱序**：单调序号 `seq` 位于密文内部。接收端按 `(监听端口, 对端地址)` 维护 1024 宽滑动窗口，窗口内乱序可达，重复或过旧的序号被丢弃；服务端另维护最近报文 salt 缓存，客户端 NAT 换端口后仍能接收后续报文，同时拒绝换端口后的原样重放。新对端地址的首个通过认证的报文可从任意序号开始。
+- **方向隔离**：两个方向密钥不同，反射回来的报文无法通过认证。
+- **错误处理**：解密或认证失败、格式错误、重放的报文一律静默丢弃，不崩溃，也不区分错误类型。
+
+### 自然语言文本混淆模式（`--obfs text` / `lexis-text-cipher`）
+
+`crates/lexis-text-cipher` 是从 `lexis-tunnel` v2/v4（`bb-k-v4s`）拆出的独立可插拔 Rust 组件，不反向依赖 Kaze，可直接嵌入其他项目。在 Kaze 中可通过 `--obfs text`（或环境变量 `KAZE_OBFS=text`）在 UDP 传输层启用，直接通过域分离 HKDF-SHA256 复用既有 `KAZE_PSK`，无需配置第二套密钥：
+
+```bash
+./kaze server --bind 127.0.0.1:9000 --obfs text --target 127.0.0.1:8000
+./kaze client --server 127.0.0.1:9000 --obfs text --listen 127.0.0.1:8080 --paths 1
+```
+
+核心安全与统计特性：
+
+- **自然语言词频**：内嵌 46,701 词英语词表（源自 FrequencyWords / OpenSubtitles 2018，CC BY-SA 4.0），按 194 个近等频组执行 group-flat 量化（频率和恒为 2²⁴），每会话通过 AES-256-CTR Fisher-Yates 仅在同组内重排词序，任意密钥下词频分布与自然语料完全一致。
+- **统计不可区分**：采用 HCTR2-AES256 宽块可调 SPRP 与 surjective bits-back DTE（`bb-k-v4s`），线路报文为纯小写英文单词序列，无固定魔数、无明文帧头、无确定性重复前缀，尾部比特由密钥派生 AES-128-CTR 流生成并做重编码校验。
+- **Honey-Cipher**：采用模化长度编码（任意 16-bit 长度字段在任意密钥下都解码为合法范围长度，配合 `SmallFramePolicy::Honey` 消除小包填充区分器）；`open_frame_honey` 为全函数，错密钥或伪造文本解密绝不报错/崩溃，并稳定输出符合自然语言词频分布的诱饵文本。
+
 ### 固定目标 UDP 中继
 
 ```bash
