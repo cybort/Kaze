@@ -2,9 +2,13 @@
 //! stream may be attempted, including its OPEN and half-close frames.
 use super::{encode_stream_frame, KazeSession, StreamEvent};
 use std::collections::{HashMap, VecDeque};
+struct Frame {
+    data: Vec<u8>,
+    _credit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
 #[derive(Default)]
 pub(super) struct Dispatch {
-    queues: HashMap<u32, VecDeque<Vec<u8>>>,
+    queues: HashMap<u32, VecDeque<Frame>>,
     ready: VecDeque<u32>,
     count: usize,
 }
@@ -13,15 +17,19 @@ impl Dispatch {
         self.count < 256
     }
     pub fn push(&mut self, ev: StreamEvent) {
-        let (sid, data) = match ev {
-            StreamEvent::Data(id, v) => (id, v),
-            StreamEvent::Closed(id) => (id, Vec::new()),
+        let (sid, data, credit) = match ev {
+            StreamEvent::Read(id, v, c) => (id, v, Some(c)),
+            StreamEvent::Data(id, v) => (id, v, None),
+            StreamEvent::Closed(id) => (id, Vec::new(), None),
         };
         let q = self.queues.entry(sid).or_default();
         if q.is_empty() {
             self.ready.push_back(sid)
         }
-        q.push_back(encode_stream_frame(&data));
+        q.push_back(Frame {
+            data: encode_stream_frame(&data),
+            _credit: credit,
+        });
         self.count += 1;
     }
     pub fn pump(&mut self, s: &mut KazeSession, now: f64) {
@@ -32,7 +40,8 @@ impl Dispatch {
             }
             let sid = self.ready.pop_front().unwrap();
             let q = self.queues.get_mut(&sid).unwrap();
-            if s.send_stream(sid, &q[0], now) || s.streams.get(&sid).is_none_or(|st| st.failed) {
+            if s.send_stream(sid, &q[0].data, now) || s.streams.get(&sid).is_none_or(|st| st.failed)
+            {
                 q.pop_front();
                 self.count -= 1;
                 stalled = 0;
@@ -65,15 +74,22 @@ mod tests {
         s.negotiated_caps = kaze::cap::ALL;
         s.streams.insert(1, kaze::bearers::StreamBearer::new(1, 0));
         let mut d = Dispatch::default();
-        d.push(StreamEvent::Data(1, vec![7; 8192]));
+        let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        d.push(StreamEvent::Read(
+            1,
+            vec![7; 8192],
+            permits.clone().try_acquire_owned().unwrap(),
+        ));
         d.push(StreamEvent::Closed(1));
         d.push(StreamEvent::Data(2, b"OPEN".to_vec()));
         d.pump(&mut s, 1.);
         assert_eq!(d.count, 2);
+        assert_eq!(permits.available_permits(), 0);
         assert_eq!(s.streams[&2].next_tx_seq, 1);
         s.streams.get_mut(&1).unwrap().window = 64;
         d.pump(&mut s, 1.1);
         assert_eq!(d.count, 0);
+        assert_eq!(permits.available_permits(), 1);
         assert_eq!(
             s.streams[&1].in_flight.values().last().unwrap().payload,
             encode_stream_frame(&[])

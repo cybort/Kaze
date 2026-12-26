@@ -561,6 +561,7 @@ async fn spawn_metrics_server(bind: String, metrics_text: Arc<Mutex<String>>) {
 // ---------------------------------------------------------------------------
 
 enum StreamEvent {
+    Read(u32, Vec<u8>, tokio::sync::OwnedSemaphorePermit),
     Data(u32, Vec<u8>),
     Closed(u32),
 }
@@ -652,8 +653,14 @@ fn spawn_tcp_bridge(
     });
 
     tokio::spawn(async move {
+        // Keep one bulk reader from filling the shared event channel.
+        // Credits follow data through dispatch, until admission or cancellation.
+        let credits = Arc::new(tokio::sync::Semaphore::new(16));
         let mut buf = vec![0u8; 8192];
         loop {
+            let Ok(credit) = credits.clone().acquire_owned().await else {
+                break;
+            };
             match rd.read(&mut buf).await {
                 Ok(0) | Err(_) => {
                     let _ = tx_to_tunnel.send(StreamEvent::Closed(stream_id)).await;
@@ -661,7 +668,7 @@ fn spawn_tcp_bridge(
                 }
                 Ok(n) => {
                     if tx_to_tunnel
-                        .send(StreamEvent::Data(stream_id, buf[..n].to_vec()))
+                        .send(StreamEvent::Read(stream_id, buf[..n].to_vec(), credit))
                         .await
                         .is_err()
                     {
