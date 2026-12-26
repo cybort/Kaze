@@ -166,6 +166,8 @@ impl RateController {
 #[derive(Debug, Clone)]
 pub struct PathState {
     pub probe_loss: f64,
+    recent_bytes: [usize; 2],
+    period: u64,
     pub trial: crate::trial::Trial,
     pub path_id: String,
     pub carrier_type: String,
@@ -190,6 +192,8 @@ impl PathState {
             path_id,
             carrier_type,
             probe_loss: 0.0,
+            recent_bytes: [0; 2],
+            period: 0,
             trial: Default::default(),
             srtt_ms: 50.0,
             min_rtt_ms: 50.0,
@@ -245,6 +249,28 @@ impl PathState {
         self.loss_rate = (1.0 - loss_alpha) * self.loss_rate + loss_alpha * sample;
     }
 
+    // Two 100 ms buckets, counted in both directions. Consult only on
+    // initial assignment so a long transfer cannot chase its own traffic.
+    pub(crate) fn note_stream(&mut self, bytes: usize, now: f64) {
+        let t = (now * 10.) as u64;
+        if t > self.period {
+            self.recent_bytes[1] = if t - self.period == 1 {
+                self.recent_bytes[0]
+            } else {
+                0
+            };
+            self.recent_bytes[0] = 0;
+            self.period = t;
+        }
+        self.recent_bytes[0] = self.recent_bytes[0].saturating_add(bytes);
+    }
+    fn load(&self, now: f64) -> usize {
+        match ((now * 10.) as u64).saturating_sub(self.period) {
+            0 => self.recent_bytes[0].saturating_add(self.recent_bytes[1]),
+            1 => self.recent_bytes[0],
+            _ => 0,
+        }
+    }
     pub fn score(&self) -> f64 {
         if self.trial.stale {
             return 1e12;
@@ -329,6 +355,28 @@ impl PathManager {
             .min_by(|a, b| a.score().total_cmp(&b.score()))
     }
 
+    pub(crate) fn new_stream_path(&self, now: f64) -> Option<String> {
+        let best = self.best_path()?;
+        let busy = best.load(now);
+        if busy >= 64 * 1024 {
+            if let Some(p) = self
+                .paths
+                .values()
+                .filter(|p| {
+                    p.active
+                        && !p.trial.stale
+                        && p.load(now) < busy / 2
+                        && p.loss_rate.max(p.probe_loss)
+                            <= best.loss_rate.max(best.probe_loss) + 0.005
+                        && p.srtt_ms <= best.srtt_ms + 10.
+                })
+                .min_by_key(|p| p.load(now))
+            {
+                return Some(p.path_id.clone());
+            }
+        }
+        Some(best.path_id.clone())
+    }
     pub fn select_pinned_path(
         &self,
         current_pinned: Option<&str>,

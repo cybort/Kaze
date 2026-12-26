@@ -1147,3 +1147,69 @@ fn e2e_socks5_rfc1929_auth_and_server_no_stream_rejection() {
         );
     }
 }
+
+#[test]
+fn incremental_stripe_repair_uses_fresh_rows_and_negotiates() {
+    for caps in [cap::ALL, cap::ALL & !cap::STRIPE_HARQ] {
+        let (mut c, mut s) = make_pair_caps(caps);
+        c.cfg.fec.stripe_size = 64;
+        for i in 0..64 {
+            assert!(c.send_stream(1, &[i; 600], 11.0))
+        }
+        // The initial row cannot cover three losses.
+        for (pid, p) in c.outbox.drain(..).skip(3) {
+            assert!(s.on_packet(&p, &pid, 11.01));
+        }
+        s.tick_ms(11.10);
+        s.tick_ms(11.11);
+        for (pid, p) in s.outbox.drain(..) {
+            c.on_packet(&p, &pid, 11.12);
+        }
+        for (pid, p) in c.outbox.drain(..) {
+            s.on_packet(&p, &pid, 11.13);
+        }
+        if caps == cap::ALL {
+            assert_eq!(s.metrics.harq_requests_sent, 1);
+            assert_eq!(c.metrics.harq_repairs_sent, 2);
+            assert_eq!(c.metrics.stream_retransmits, 0);
+            let expected: Vec<_> = (0..64).flat_map(|i| [i; 600]).collect();
+            assert_eq!(
+                s.delivered_stream_data[&1]
+                    .iter()
+                    .copied()
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        } else {
+            assert_eq!(s.metrics.harq_requests_sent, 0);
+        }
+    }
+}
+
+#[test]
+fn bulk_ack_coalescing_and_interactive_path() {
+    use kaze::wire::{MsgType, SessionHeader};
+    let (mut c, mut s) = make_pair_caps(cap::ALL);
+    for x in [&mut c, &mut s] {
+        x.attach_carrier("udp-1".into(), "udp".into());
+    }
+    for i in 0..80 {
+        let now = 11. + i as f64 * 0.001;
+        assert!(c.send_stream(1, &[3; 1024], now));
+        for (pid, pkt) in c.outbox.drain(..) {
+            assert!(s.on_packet(&pkt, &pid, now));
+        }
+    }
+    let acks = s
+        .outbox
+        .iter()
+        .filter(|(_, p)| SessionHeader::unpack(p).unwrap().msg_type == MsgType::StreamAck)
+        .count();
+    assert_eq!(acks, 23);
+    for x in [&mut c, &mut s] {
+        assert!(x.send_stream(2, b"OPEN", 11.08));
+        assert_eq!(x.streams[&2].pinned_path_id.as_deref(), Some("udp-1"));
+        assert!(x.send_stream(3, b"OPEN", 11.31));
+        assert_eq!(x.streams[&3].pinned_path_id.as_deref(), Some("udp-0"));
+    }
+}

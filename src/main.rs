@@ -44,6 +44,11 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Print build and CPU details or a script-friendly version
+    Version {
+        #[arg(short, long)]
+        short: bool,
+    },
     /// Relay encrypted UDP packets to one fixed endpoint
     Middle {
         #[arg(long)]
@@ -76,6 +81,9 @@ enum Command {
         /// Fixed TCP forwarding target (host:port) for `OPEN` streams (Python interop)
         #[arg(long)]
         target: Option<String>,
+        /// Local source IP for outgoing TCP connections (OPEN and DIAL)
+        #[arg(long)]
+        outbound_ip: Option<std::net::IpAddr>,
         /// Allow dynamic SOCKS5/transparent `DIAL<host:port>` targets on server
         #[arg(long, default_value_t = false)]
         allow_dial: bool,
@@ -557,24 +565,36 @@ enum StreamEvent {
     Closed(u32),
 }
 
-// Preserve stream ordering across rate/window backpressure. Hold at most one
-// event outside the bounded channel, and retry after processing incoming ACKs.
-fn retry_event(session: &mut KazeSession, pending: &mut Option<StreamEvent>, now: f64) -> bool {
-    let Some(ev) = pending.as_ref() else {
-        return true;
+mod dispatch;
+use dispatch::Dispatch;
+
+async fn connect_target(
+    addr: &str,
+    source: Option<std::net::IpAddr>,
+) -> std::io::Result<TcpStream> {
+    let Some(ip) = source else {
+        return TcpStream::connect(addr).await;
     };
-    let (sid, data) = match ev {
-        StreamEvent::Data(sid, data) => (*sid, data.as_slice()),
-        StreamEvent::Closed(sid) => (*sid, &[][..]),
-    };
-    if session.send_stream(sid, &encode_stream_frame(data), now)
-        || session.streams.get(&sid).is_none_or(|st| st.failed)
+    let mut error = std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        "no destination matching --outbound-ip family",
+    );
+    for remote in tokio::net::lookup_host(addr)
+        .await?
+        .filter(|r| r.is_ipv4() == ip.is_ipv4())
     {
-        *pending = None;
-        true
-    } else {
-        false
+        let socket = if ip.is_ipv4() {
+            tokio::net::TcpSocket::new_v4()?
+        } else {
+            tokio::net::TcpSocket::new_v6()?
+        };
+        socket.bind(SocketAddr::new(ip, 0))?;
+        match socket.connect(remote).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => error = e,
+        }
     }
+    Err(error)
 }
 
 fn socks_reply(status: u8) -> Vec<u8> {
@@ -700,7 +720,8 @@ async fn sidecar(transport: &str, tx: mpsc::Sender<(String, Vec<u8>)>) -> Result
 
 struct ServerSessionState {
     backend: Backends,
-    pending: Option<StreamEvent>,
+    pending: Dispatch,
+    outbound_ip: Option<std::net::IpAddr>,
     created: f64,
     session: KazeSession,
     path_addrs: HashMap<String, (usize, SocketAddr)>,
@@ -719,6 +740,7 @@ async fn run_server(
     obfs: ObfsMode,
     psk: Vec<u8>,
     target: Option<String>,
+    outbound_ip: Option<std::net::IpAddr>,
     allow_dial: bool,
     stream_enabled: bool,
     tun_name: Option<String>,
@@ -946,7 +968,7 @@ async fn run_server(
                         let (ev_tx, ev_rx)=mpsc::channel(256);
                         let sess=KazeSession::new(false,cfg.clone(),Some(sid),cap::ALL,true,None);
                         sessions.insert(sid, ServerSessionState {
-                            session: sess,backend:backend.clone(), pending:None,created:now,
+                            session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                             path_addrs: HashMap::new(),
                             addr_paths: HashMap::new(),
                             tls_tx: None,
@@ -1037,7 +1059,7 @@ async fn run_server(
                                 None,
                             );
                             sessions.insert(sid, ServerSessionState {
-                                session: sess,backend:backend.clone(), pending:None,created:now,
+                                session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                                 path_addrs: HashMap::new(),
                                 addr_paths: HashMap::new(),
                                 tls_tx: None,
@@ -1091,7 +1113,7 @@ async fn run_server(
                             None,
                         );
                         sessions.insert(sid, ServerSessionState {
-                            session: sess,backend:backend.clone(), pending:None,created:now,
+                            session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                             path_addrs: HashMap::new(),
                             addr_paths: HashMap::new(),
                             tls_tx: Some(out_tx.clone()),
@@ -1123,10 +1145,11 @@ async fn run_server(
             _ = tick_ms_int.tick() => {
                 let now = mono_secs(origin);
                 for st in sessions.values_mut() {
-                    while retry_event(&mut st.session,&mut st.pending,now){
+                    while st.pending.room(){
                         let Ok(ev)=st.stream_ev_rx.try_recv() else {break};
-                        st.pending=Some(ev);
+                        st.pending.push(ev);
                     }
+                    st.pending.pump(&mut st.session,now);
                     st.session.tick_ms(now);
                     flush_server_session(st, &udp, &server_fakes, &mut text_obfs, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now).await;
                 }
@@ -1239,10 +1262,11 @@ async fn flush_server_session(
                     let (tx_to_tcp, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(256);
                     entry.tx_to_tcp = Some(tx_to_tcp);
                     let ev_tx = st.stream_ev_tx.clone();
+                    let source = st.outbound_ip;
                     tokio::spawn(async move {
                         match tokio::time::timeout(
                             Duration::from_secs(10),
-                            TcpStream::connect(&addr),
+                            connect_target(&addr, source),
                         )
                         .await
                         {
@@ -1848,7 +1872,7 @@ async fn run_client(
     let mut bench_tick = tokio::time::interval(Duration::from_micros(bench_interval_us));
 
     let mut last_save = 0.0;
-    let mut pending = None;
+    let mut pending = Dispatch::default();
     let mut accepted = 0u64;
     let mut active_streams: HashMap<u32, ActiveStream> = HashMap::new();
     let (stream_ev_tx, mut stream_ev_rx) = mpsc::channel::<StreamEvent>(256);
@@ -1884,7 +1908,7 @@ async fn run_client(
                 session.send_datagram(&ip_pkt, now, None);
                 flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
-            Some(conn) = new_tcp_rx.recv(), if pending.is_none() => {
+            Some(conn) = new_tcp_rx.recv(), if pending.room() => {
                 let now = mono_secs(origin);
                 let (tx_to_tcp, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(256);
                 let abort_tcp =
@@ -1896,13 +1920,13 @@ async fn run_client(
                     tx_to_tcp: Some(tx_to_tcp),
                     abort_tcp,
                 });
-                pending=Some(StreamEvent::Data(conn.stream_id,conn.init_cmd));retry_event(&mut session,&mut pending,now);
+                pending.push(StreamEvent::Data(conn.stream_id,conn.init_cmd));pending.pump(&mut session,now);
                 flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
-            Some(ev) = stream_ev_rx.recv(), if pending.is_none() => {
+            Some(ev) = stream_ev_rx.recv(), if pending.room() => {
                 let now = mono_secs(origin);
-                pending=Some(ev);
-                retry_event(&mut session,&mut pending,now);
+                pending.push(ev);
+                pending.pump(&mut session,now);
                 flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
             _ = bench_tick.tick(), if bench => {
@@ -1921,7 +1945,7 @@ async fn run_client(
             }
             _ = tick_ms_int.tick() => {
                 let now = mono_secs(origin);
-                session.tick_ms(now); if session.timed_out{return Err("session timed out".into())} retry_event(&mut session,&mut pending,now);
+                session.tick_ms(now); if session.timed_out{return Err("session timed out".into())} pending.pump(&mut session,now);
                 if session.handshake_complete && now - session.last_rx > 2.0 {
                     if matches!(transport.as_str(), "tls" | "quic") {
                         if let Ok(remotes) = ports::resolve(&server).await {
@@ -2167,9 +2191,25 @@ async fn flush_client_outbox(
 #[tokio::main]
 #[allow(deprecated)]
 async fn main() {
-    eprintln!("[kaze] FEC {}", kaze::vector::backend());
     let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
+    if !matches!(cli.cmd, Command::Version { .. }) {
+        eprintln!("[kaze] FEC {}", kaze::vector::backend());
+    }
     let res = match cli.cmd {
+        Command::Version { short } => {
+            let version = env!("CARGO_PKG_VERSION");
+            if short {
+                println!("v{version}")
+            } else {
+                println!(
+                    "kaze v{version} {}/{} FEC={}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                    kaze::vector::backend()
+                )
+            }
+            Ok(())
+        }
         Command::Middle {
             bind,
             upstream,
@@ -2182,6 +2222,7 @@ async fn main() {
             obfs,
             psk,
             target,
+            outbound_ip,
             allow_dial,
             stream,
             no_stream,
@@ -2210,6 +2251,7 @@ async fn main() {
                         obfs_mode,
                         psk_bytes,
                         target,
+                        outbound_ip,
                         allow_dial,
                         stream_enabled,
                         tun,

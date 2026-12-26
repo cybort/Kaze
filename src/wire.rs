@@ -22,6 +22,7 @@ pub enum MsgType {
     StreamAck = 0x15,
     DatagramTelemetry = 0x16,
     StreamRepair = 0x17,
+    StripeNack = 0x1a,
     Trial = 0x18,
     TrialAck = 0x19,
     MigrateInit = 0x20,
@@ -49,6 +50,7 @@ impl TryFrom<u8> for MsgType {
             0x15 => Ok(Self::StreamAck),
             0x16 => Ok(Self::DatagramTelemetry),
             0x17 => Ok(Self::StreamRepair),
+            0x1a => Ok(Self::StripeNack),
             0x18 => Ok(Self::Trial),
             0x19 => Ok(Self::TrialAck),
             0x20 => Ok(Self::MigrateInit),
@@ -72,7 +74,8 @@ pub mod cap {
     pub const MULTIPATH: u32 = 1 << 7;
     pub const STRIPE: u32 = 1 << 8;
     pub const TRIAL: u32 = 1 << 9;
-    pub const ALL: u32 = ALL_V1 | STRIPE | TRIAL;
+    pub const STRIPE_HARQ: u32 = 1 << 10;
+    pub const ALL: u32 = ALL_V1 | STRIPE | TRIAL | STRIPE_HARQ;
     pub const ALL_V1: u32 =
         DATAGRAM | STREAM | FEC_RS | HARQ | SIZE_PROBE | MIGRATION | CAREFUL_RESUME | MULTIPATH;
 

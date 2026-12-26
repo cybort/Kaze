@@ -33,7 +33,8 @@ pub struct CarrierInfo {
 
 #[derive(Debug, Clone)]
 struct PathObs {
-    window: ReplayWindow,
+    committed: u32,
+    pending: BTreeMap<u32, f64>,
     received: u32,
     last: f64,
     maximum: u32,
@@ -43,9 +44,44 @@ struct PathObs {
 }
 
 impl PathObs {
+    // Only publish a contiguous, finalised prefix. Late packets never
+    // subtract from an already reported loss counter.
+    fn observe(&mut self, n: u32, now: f64, wait: f64) {
+        if n <= self.committed {
+            return;
+        }
+        if n == self.committed + 1 {
+            self.committed = n;
+            self.received += 1;
+            self.dirty = true;
+        } else {
+            self.pending.entry(n).or_insert(now);
+        }
+        self.advance(now, wait);
+    }
+    fn advance(&mut self, now: f64, wait: f64) {
+        while let Some((&first, &at)) = self.pending.first_key_value() {
+            let gap = first - self.committed - 1;
+            if gap > 0 {
+                let high = *self.pending.last_key_value().unwrap().0;
+                if high - self.committed <= 256 && now - at < wait {
+                    break;
+                }
+                self.bursts += 1;
+                self.gaps += gap;
+                self.maximum = self.maximum.max(gap);
+            }
+            self.pending.pop_first();
+            self.committed = first;
+            self.received += 1;
+            self.dirty = true;
+        }
+    }
+
     fn new() -> Self {
         Self {
-            window: ReplayWindow::new(512),
+            committed: 0,
+            pending: BTreeMap::new(),
             received: 0,
             last: 0.0,
             maximum: 0,
@@ -975,12 +1011,13 @@ impl KazeSession {
             return false;
         }
         let current_pin = self.streams[&stream_id].pinned_path_id.clone();
-        let Some(pid) = self
-            .path_mgr
-            .select_pinned_path(current_pin.as_deref(), &mut self.metrics)
-        else {
-            return false;
+        let chosen = if current_pin.is_none() {
+            self.path_mgr.new_stream_path(now)
+        } else {
+            self.path_mgr
+                .select_pinned_path(current_pin.as_deref(), &mut self.metrics)
         };
+        let Some(pid) = chosen else { return false };
         let st = self.streams.get_mut(&stream_id).unwrap();
         st.pinned_path_id = Some(pid.clone());
         if st.failed {
@@ -1003,6 +1040,11 @@ impl KazeSession {
             return false;
         }
 
+        self.path_mgr
+            .paths
+            .get_mut(&pid)
+            .unwrap()
+            .note_stream(data.len(), now);
         self.metrics.payload_bytes_sent += data.len() as u64;
         for i in 0..count {
             let start = i * chunk_sz;
@@ -1216,6 +1258,7 @@ impl KazeSession {
                 }
             }
             MsgType::Trial | MsgType::TrialAck => self.trial_frame(h.msg_type, &pt, pid, now)?,
+            MsgType::StripeNack => self.stripe_nack(&pt, now)?,
             MsgType::StreamRepair => self.repair(&pt, pid, now)?,
             MsgType::DataStream => {
                 if (self.negotiated_caps & cap::STREAM) == 0 {
@@ -1470,23 +1513,15 @@ impl KazeSession {
     }
 
     fn observe_path_seq(&mut self, pid: &str, n: u32, now: f64) {
-        let should_report = {
-            let o = self.obs.entry(pid.to_string()).or_insert_with(PathObs::new);
-            let gap = (n as i64) - o.window.high().max(0) - 1;
-            if !o.window.accept(n as u64) {
-                return;
-            }
-            o.received += 1;
-            if gap > 0 {
-                let g = gap as u32;
-                o.bursts += 1;
-                o.gaps += g;
-                o.maximum = o.maximum.max(g);
-            }
-            o.dirty = true;
-            o.received % 64 == 0
-        };
-        if should_report {
+        let wait = self
+            .path_mgr
+            .paths
+            .get(pid)
+            .map_or(0.025, |p| (p.srtt_ms * 0.00075).clamp(0.015, 0.080));
+        let o = self.obs.entry(pid.to_string()).or_insert_with(PathObs::new);
+        let before = o.received;
+        o.observe(n, now, wait);
+        if o.received / 64 != before / 64 {
             self.send_telemetry_report(pid, now);
         }
     }
@@ -1495,7 +1530,7 @@ impl KazeSession {
         let body = {
             let Some(o) = self.obs.get(pid) else { return };
             let mut b = Vec::with_capacity(28);
-            b.extend_from_slice(&(o.window.high().max(0) as u32).to_be_bytes());
+            b.extend_from_slice(&o.committed.to_be_bytes());
             b.extend_from_slice(&o.received.to_be_bytes());
             b.extend_from_slice(&o.bursts.to_be_bytes());
             b.extend_from_slice(&o.gaps.to_be_bytes());
@@ -1626,12 +1661,23 @@ impl KazeSession {
                 buf.extend(c);
             }
         }
+        if let Some(p) = self.path_mgr.paths.get_mut(pid) {
+            p.note_stream(payload.len(), now);
+        }
         let return_path = self.path_mgr.best_path().map(|p| p.path_id.clone());
         let pid = if self.negotiated_caps & cap::TRIAL != 0 {
             return_path.as_deref().unwrap_or(pid)
         } else {
             pid
         };
+        // A new flow, a hole, a duplicate or a gap fill needs immediate feedback.
+        // Bulk in-order traffic can share one cumulative ACK per four packets.
+        let defer = cum_ack > 4
+            && cum_ack % 4 != 0
+            && sacks.is_empty()
+            && bh.seq.checked_add(1) == Some(cum_ack)
+            && payload.len() >= 512
+            && self.negotiated_caps & cap::STRIPE != 0;
         let mut ack_body = Vec::with_capacity(9 + 4 * sacks.len());
         ack_body.extend_from_slice(&bh.channel_id.to_be_bytes());
         ack_body.extend_from_slice(&cum_ack.to_be_bytes());
@@ -1639,9 +1685,10 @@ impl KazeSession {
         for s in sacks {
             ack_body.extend_from_slice(&s.to_be_bytes());
         }
-        if self
-            .send_encrypted(MsgType::StreamAck, &ack_body, pid, now, "keepalive", false)
-            .is_some()
+        if !defer
+            && self
+                .send_encrypted(MsgType::StreamAck, &ack_body, pid, now, "keepalive", false)
+                .is_some()
         {
             self.pending_acks.remove(&bh.channel_id);
         } else {
@@ -1924,7 +1971,7 @@ impl KazeSession {
         for sid in sids {
             let seqs: Vec<u32> = self.streams[&sid].in_flight.keys().copied().collect();
             for seq in seqs {
-                let (pid, moved, retries, last_tx_at, payload) = {
+                let (pid, moved, retries, last_tx_at) = {
                     let Some(item) = self.streams[&sid].in_flight.get(&seq) else {
                         continue;
                     };
@@ -1933,7 +1980,6 @@ impl KazeSession {
                         item.moved,
                         item.retries,
                         item.last_tx_at,
-                        item.payload.clone(),
                     )
                 };
                 let reliable = self
@@ -1965,9 +2011,10 @@ impl KazeSession {
                     frag_total: 1,
                     pad_len: 0,
                 };
+                let payload = &self.streams[&sid].in_flight[&seq].payload;
                 let mut body = Vec::with_capacity(BEARER_HEADER_SIZE + payload.len());
                 body.extend_from_slice(&bh.pack());
-                body.extend_from_slice(&payload);
+                body.extend_from_slice(payload);
                 if self
                     .send_encrypted(MsgType::DataStream, &body, &alt, now, "payload", false)
                     .is_none()
@@ -1996,6 +2043,14 @@ impl KazeSession {
     }
 
     fn feedback_tick(&mut self, now: f64) {
+        for (pid, o) in &mut self.obs {
+            let wait = self
+                .path_mgr
+                .paths
+                .get(pid)
+                .map_or(0.025, |p| (p.srtt_ms * 0.00075).clamp(0.015, 0.080));
+            o.advance(now, wait);
+        }
         let dirty_pids: Vec<String> = self
             .obs
             .iter()
@@ -2143,5 +2198,24 @@ impl KazeSession {
             .map(|c| c.path_id.clone())?;
         let _ = self.initiate_migration(&target_pid, now);
         Some(target)
+    }
+}
+
+#[cfg(test)]
+mod observation_tests {
+    use super::*;
+    #[test]
+    fn reorder_then_loss() {
+        let mut obs = PathObs::new();
+        for n in [1, 3, 3, 2, 5] {
+            obs.observe(n, 1., 0.025);
+        }
+        assert_eq!((obs.committed, obs.gaps, obs.received), (3, 0, 3));
+        obs.advance(1.03, 0.025);
+        obs.observe(4, 1.04, 0.025);
+        assert_eq!((obs.committed, obs.gaps, obs.received), (5, 1, 4));
+        obs.observe(5000, 1.05, 0.025);
+        assert_eq!(obs.committed, 5000);
+        assert_eq!(obs.received + obs.gaps, 5000);
     }
 }

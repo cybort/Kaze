@@ -5,18 +5,31 @@ pub async fn resolve(value: &str) -> Result<Vec<SocketAddr>, String> {
     let (host, range) = value
         .rsplit_once(':')
         .ok_or("expected host:port or host:first-last")?;
-    let (first, last) = range.split_once('-').unwrap_or((range, range));
-    let a = first.parse::<u16>().map_err(|_| "invalid port")?;
-    let b = last.parse::<u16>().map_err(|_| "invalid end port")?;
-    if a == 0 || a > b || b - a >= 16 {
-        return Err("expected 1..16 consecutive nonzero ports".into());
+    let mut ports = Vec::new();
+    for part in range.split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let a = first.parse::<u16>().map_err(|_| "invalid port")?;
+        let b = last.parse::<u16>().map_err(|_| "invalid end port")?;
+        if a == 0 || a > b || b - a >= 16 {
+            return Err("invalid port range".into());
+        }
+        for port in a..=b {
+            if ports.len() >= 16 || ports.contains(&port) {
+                return Err("expected 1..16 distinct ports".into());
+            }
+            ports.push(port);
+        }
     }
+    let a = ports[0];
     let addr = tokio::net::lookup_host(format!("{host}:{a}"))
         .await
         .map_err(|e| e.to_string())?
         .next()
         .ok_or("no address")?;
-    Ok((a..=b).map(|p| SocketAddr::new(addr.ip(), p)).collect())
+    Ok(ports
+        .into_iter()
+        .map(|p| SocketAddr::new(addr.ip(), p))
+        .collect())
 }
 pub struct Ports {
     pub sockets: Vec<Arc<UdpSocket>>,
@@ -143,6 +156,12 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn ranges() {
+        let sparse = resolve("127.0.0.1:9011,9002-9003").await.unwrap();
+        assert_eq!(
+            sparse.iter().map(|a| a.port()).collect::<Vec<_>>(),
+            [9011, 9002, 9003]
+        );
+        assert!(resolve("127.0.0.1:9000-9001,9001").await.is_err());
         for bad in ["localhost:0", "127.0.0.1:42-41", "[::1]:1-17", "host:65536"] {
             assert!(resolve(bad).await.is_err());
         }

@@ -75,13 +75,14 @@ jobs:
           key: kaze-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('src/**/*.rs') }}
           restore-keys: kaze-${{ matrix.target }}-${{ hashFiles('Cargo.lock') }}-
       - run: cargo fmt --check
-      - run: cargo test --locked --target "$TARGET"
+      - run: cargo test --workspace --locked --target "$TARGET"
       - run: cargo build --release --locked --target "$TARGET"
       - name: Verify CLI
         run: |
           exe=target/$TARGET/release/kaze
           if [[ "$RUNNER_OS" == Windows ]]; then exe=$exe.exe; fi
           "$exe" --version
+          "$exe" version --short | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+'
           "$exe" server --help
           "$exe" client --help
           "$exe" middle --help
