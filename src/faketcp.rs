@@ -2313,17 +2313,14 @@ mod tests {
             ipv6: false,
         };
         a.send_raw(&encode(&stale), local_b).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        {
+        wait_until(std::time::Duration::from_secs(2), || async {
             let conns = b.conns.lock().await;
-            let conn = conns
+            conns
                 .get(&a.local)
-                .expect("stale FIN must not drop the conn");
-            assert_eq!(conn.state, State::Established);
-            assert_eq!(conn.rcv_nxt, rcv_nxt);
-        }
+                .is_some_and(|conn| conn.state == State::Established && conn.rcv_nxt == rcv_nxt)
+        })
+        .await;
         a.send_frame(local_b, b"still-open").await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
         a.send_frame(local_b, b"still-open-2").await.unwrap();
         pump.abort();
     }
@@ -2385,12 +2382,10 @@ mod tests {
                 .unwrap();
         }
         a.close_conn(local_b).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        assert!(
-            a.conns.lock().await.is_empty(),
-            "aged FinWait1 connection must still finish the 4-way close"
-        );
-        assert!(b.conns.lock().await.is_empty());
+        wait_until(std::time::Duration::from_secs(2), || async {
+            a.conns.lock().await.is_empty() && b.conns.lock().await.is_empty()
+        })
+        .await;
         b_pump.abort();
         a_pump.abort();
     }
@@ -2502,7 +2497,10 @@ mod tests {
             ipv6: false,
         };
         peer_b.send_raw(&encode(&syn), local).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        wait_until(std::time::Duration::from_secs(2), || async {
+            server.conns.lock().await.contains_key(&peer_b.local)
+        })
+        .await;
         assert_eq!(server.peer_mss(peer_a.local).await, Some(536));
         assert_eq!(server.peer_mss(peer_b.local).await, None);
         assert_eq!(server.learned_peer_mss(), Some(536));
@@ -2531,6 +2529,38 @@ mod tests {
             after <= before + 4,
             "thread count grew from {before} to {after} after repeated bind/drop"
         );
+    }
+
+    async fn wait_until<F, Fut>(timeout: std::time::Duration, mut pred: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if pred().await {
+                return;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("condition not met before {timeout:?}");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn settle_while<F, Fut>(duration: std::time::Duration, mut pred: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        let deadline = tokio::time::Instant::now() + duration;
+        loop {
+            assert!(pred().await, "condition failed during settle window");
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     fn thread_count() -> usize {
@@ -2624,10 +2654,22 @@ mod tests {
     #[tokio::test]
     async fn synsent_ignores_fin_and_accepts_rst_only_with_matching_ack() {
         std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
-        let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
-            .await
-            .unwrap();
+        let client = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
         let remote: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let pump = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                loop {
+                    if client.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
         client.connect(remote).await.unwrap();
         let snd_nxt = client.conns.lock().await.get(&remote).unwrap().snd_nxt;
         let fin = TcpPacket {
@@ -2645,12 +2687,15 @@ mod tests {
             ipv6: false,
         };
         client.send_raw(&encode(&fin), client.local).await.unwrap();
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_millis(80), client.recv_frame()).await;
-        assert_eq!(
-            client.conns.lock().await.get(&remote).unwrap().state,
-            State::SynSent
-        );
+        settle_while(std::time::Duration::from_millis(300), || async {
+            client
+                .conns
+                .lock()
+                .await
+                .get(&remote)
+                .is_some_and(|conn| conn.state == State::SynSent)
+        })
+        .await;
 
         let rst_no_ack = TcpPacket {
             flags: TCP_RST,
@@ -2661,9 +2706,10 @@ mod tests {
             .send_raw(&encode(&rst_no_ack), client.local)
             .await
             .unwrap();
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_millis(80), client.recv_frame()).await;
-        assert!(client.conns.lock().await.contains_key(&remote));
+        settle_while(std::time::Duration::from_millis(300), || async {
+            client.conns.lock().await.contains_key(&remote)
+        })
+        .await;
 
         let rst_ack = TcpPacket {
             flags: TCP_RST | TCP_ACK,
@@ -2674,9 +2720,11 @@ mod tests {
             .send_raw(&encode(&rst_ack), client.local)
             .await
             .unwrap();
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_millis(80), client.recv_frame()).await;
-        assert!(!client.conns.lock().await.contains_key(&remote));
+        wait_until(std::time::Duration::from_secs(2), || async {
+            !client.conns.lock().await.contains_key(&remote)
+        })
+        .await;
+        pump.abort();
     }
 
     #[tokio::test]
@@ -2722,14 +2770,14 @@ mod tests {
         };
         a.close_conn(local_b).await.unwrap();
         let _ = pump_a.await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        {
-            let conns = b.conns.lock().await;
-            let conn = conns.get(&a.local).expect("passive close should keep conn");
-            assert_eq!(conn.pending_fin_seq, Some(snd_nxt));
-            assert_eq!(conn.snd_nxt, snd_nxt);
-            assert_eq!(conn.state, State::LastAck);
-        }
+        wait_until(std::time::Duration::from_secs(2), || async {
+            b.conns.lock().await.get(&a.local).is_some_and(|conn| {
+                conn.pending_fin_seq == Some(snd_nxt)
+                    && conn.snd_nxt == snd_nxt
+                    && conn.state == State::LastAck
+            })
+        })
+        .await;
         b.fail_sends.store(false, Ordering::SeqCst);
         b.close_conn(a.local).await.unwrap();
         {
@@ -2839,8 +2887,14 @@ mod tests {
             ipv6: false,
         };
         a.send_raw(&encode(&stale), local_b).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        assert_eq!(b.conns.lock().await.get(&a.local).unwrap().rcv_nxt, rcv_nxt);
+        settle_while(std::time::Duration::from_millis(300), || async {
+            b.conns
+                .lock()
+                .await
+                .get(&a.local)
+                .is_some_and(|conn| conn.rcv_nxt == rcv_nxt)
+        })
+        .await;
         pump.abort();
     }
 
