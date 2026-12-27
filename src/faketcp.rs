@@ -1151,6 +1151,10 @@ impl FakeTcp {
                                 match conn.state {
                                     State::Established | State::SynRecv => {
                                         let fin_seq = conn.pending_fin_seq.unwrap_or(conn.snd_nxt);
+                                        // Record closing intent before any await so a concurrent
+                                        // send_frame cannot consume this FIN sequence number.
+                                        conn.pending_fin_seq = Some(fin_seq);
+                                        conn.enter_closing(State::LastAck);
                                         let fin_ip_id = conn.next_ip_id(false, self.stack);
                                         let fin_wnd = conn.next_window(self.stack, 0);
                                         pending_passive_fin = Some((
@@ -1193,18 +1197,18 @@ impl FakeTcp {
                         Ok(()) => {
                             let mut conns = self.conns.lock().await;
                             if let Some(conn) = conns.get_mut(&peer) {
-                                if conn.snd_nxt == fin_seq {
-                                    conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+                                if conn.pending_fin_seq == Some(fin_seq) {
+                                    if conn.snd_nxt == fin_seq {
+                                        conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+                                    }
+                                    conn.pending_fin_seq = None;
                                 }
-                                conn.pending_fin_seq = None;
-                                conn.enter_closing(State::LastAck);
                             }
                         }
                         Err(_) => {
                             let mut conns = self.conns.lock().await;
                             if let Some(conn) = conns.get_mut(&peer) {
                                 conn.pending_fin_seq = Some(fin_seq);
-                                conn.enter_closing(State::LastAck);
                             }
                         }
                     }
@@ -1230,9 +1234,9 @@ impl FakeTcp {
                         conn.ts_recent = ts;
                     }
                     if !pkt.payload.is_empty() {
-                        if pkt.seq == conn.rcv_nxt {
-                            conn.rcv_nxt = pkt.seq.wrapping_add(pkt.payload.len() as u32);
-                        }
+                        let wnd = u32::from(conn.current_window) << self.stack.window_scale;
+                        conn.rcv_nxt =
+                            advance_rcv_nxt(conn.rcv_nxt, pkt.seq, pkt.payload.len() as u32, wnd);
                         let payload = pkt.payload.clone();
                         let src = pkt.src;
                         drop(conns);
@@ -1316,6 +1320,27 @@ fn classify_fin_seq(seq: u32, rcv_nxt: u32, window: u32) -> FinSeqAction {
         FinSeqAction::Wait
     } else {
         FinSeqAction::Drop
+    }
+}
+
+/// Advance the receive high-water mark across an in-window datagram gap.
+/// Fake-TCP never retransmits a lost outer sequence range, so a later in-window
+/// payload must be allowed to move `rcv_nxt` forward. Stale or out-of-window
+/// segments leave `rcv_nxt` unchanged.
+fn advance_rcv_nxt(rcv_nxt: u32, seq: u32, payload_len: u32, window: u32) -> u32 {
+    if payload_len == 0 {
+        return rcv_nxt;
+    }
+    let window = window.max(1);
+    if seq.wrapping_sub(rcv_nxt) >= window {
+        return rcv_nxt;
+    }
+    let end = seq.wrapping_add(payload_len);
+    let ahead = end.wrapping_sub(rcv_nxt);
+    if ahead != 0 && ahead < (1 << 31) {
+        end
+    } else {
+        rcv_nxt
     }
 }
 
@@ -2273,6 +2298,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn advance_rcv_nxt_skips_in_window_gaps_and_ignores_stale_segments() {
+        assert_eq!(advance_rcv_nxt(1000, 1000, 100, 65536), 1100);
+        assert_eq!(advance_rcv_nxt(1000, 1100, 100, 65536), 1200);
+        assert_eq!(advance_rcv_nxt(1000, 960, 20, 65536), 1000);
+        assert_eq!(advance_rcv_nxt(1000, 1000 + 65536, 10, 65536), 1000);
+        assert_eq!(advance_rcv_nxt(u32::MAX - 10, u32::MAX - 5, 10, 65536), 4);
+        assert_eq!(advance_rcv_nxt(1000, 1000, 0, 65536), 1000);
+    }
+
     #[tokio::test]
     async fn stale_fin_does_not_close_established_connection() {
         std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
@@ -2321,7 +2356,7 @@ mod tests {
             ipv6: false,
         };
         a.send_raw(&encode(&stale), local_b).await.unwrap();
-        wait_until(std::time::Duration::from_secs(2), || async {
+        settle_while(std::time::Duration::from_millis(300), || async {
             let conns = b.conns.lock().await;
             conns
                 .get(&a.local)
@@ -2330,6 +2365,14 @@ mod tests {
         .await;
         a.send_frame(local_b, b"still-open").await.unwrap();
         a.send_frame(local_b, b"still-open-2").await.unwrap();
+        settle_while(std::time::Duration::from_millis(300), || async {
+            b.conns
+                .lock()
+                .await
+                .get(&a.local)
+                .is_some_and(|conn| conn.state == State::Established)
+        })
+        .await;
         pump.abort();
     }
 
@@ -2839,6 +2882,7 @@ mod tests {
             })
         })
         .await;
+        assert!(b.send_frame(a.local, b"after-peer-fin").await.is_err());
         b.fail_sends.store(false, Ordering::SeqCst);
         b.close_conn(a.local).await.unwrap();
         {
@@ -2957,6 +3001,109 @@ mod tests {
         })
         .await;
         pump.abort();
+    }
+
+    #[tokio::test]
+    async fn lost_datagram_gap_still_advances_rcv_nxt_and_accepts_fin() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let a = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let b = Arc::new(
+            FakeTcp::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::linux(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let local_b = b.local;
+        let pump_b = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                loop {
+                    if b.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let pump_a = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                loop {
+                    if a.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.connect(local_b).await.unwrap();
+        a.wait_established(local_b).await.unwrap();
+        let rcv_nxt = b.conns.lock().await.get(&a.local).unwrap().rcv_nxt;
+        let later = TcpPacket {
+            src: a.local,
+            dst: local_b,
+            seq: rcv_nxt.wrapping_add(100),
+            ack: 0,
+            flags: TCP_ACK,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 8,
+            options: Vec::new(),
+            payload: b"after-gap".to_vec(),
+            ipv6: false,
+        };
+        a.send_raw(&encode(&later), local_b).await.unwrap();
+        let advanced = rcv_nxt
+            .wrapping_add(100)
+            .wrapping_add(later.payload.len() as u32);
+        wait_until(std::time::Duration::from_secs(2), || async {
+            b.conns
+                .lock()
+                .await
+                .get(&a.local)
+                .is_some_and(|conn| conn.rcv_nxt == advanced)
+        })
+        .await;
+
+        let stale = TcpPacket {
+            seq: rcv_nxt,
+            payload: b"stale".to_vec(),
+            ..later.clone()
+        };
+        a.send_raw(&encode(&stale), local_b).await.unwrap();
+        settle_while(std::time::Duration::from_millis(300), || async {
+            b.conns
+                .lock()
+                .await
+                .get(&a.local)
+                .is_some_and(|conn| conn.rcv_nxt == advanced)
+        })
+        .await;
+
+        let fin = TcpPacket {
+            seq: advanced,
+            payload: Vec::new(),
+            flags: TCP_FIN | TCP_ACK,
+            ..later
+        };
+        a.send_raw(&encode(&fin), local_b).await.unwrap();
+        wait_until(std::time::Duration::from_secs(2), || async {
+            match b.conns.lock().await.get(&a.local) {
+                None => true,
+                Some(conn) => conn.state == State::LastAck,
+            }
+        })
+        .await;
+        pump_a.abort();
+        pump_b.abort();
     }
 
     #[tokio::test]
