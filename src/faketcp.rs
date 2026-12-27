@@ -686,9 +686,17 @@ impl FakeTcp {
             let sock2 = sock.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
-                while let Ok((n, peer)) = sock2.recv_from(&mut buf).await {
-                    if tx.send((peer, buf[..n].to_vec())).await.is_err() {
-                        break;
+                loop {
+                    match sock2.recv_from(&mut buf).await {
+                        Ok((n, peer)) => {
+                            if tx.send((peer, buf[..n].to_vec())).await.is_err() {
+                                break;
+                            }
+                        }
+                        // Windows reports ICMP port-unreachable as WSAECONNRESET on the
+                        // next unconnected UDP recv. That must not stop the receive loop.
+                        Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => continue,
+                        Err(_) => break,
                     }
                 }
             });
@@ -2659,7 +2667,10 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let remote: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        // Keep a live UDP socket so Windows does not answer the SYN with ICMP
+        // port-unreachable, which surfaces as WSAECONNRESET on the next recv.
+        let dummy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let remote = dummy.local_addr().unwrap();
         let pump = {
             let client = client.clone();
             tokio::spawn(async move {
@@ -2722,6 +2733,56 @@ mod tests {
             .unwrap();
         wait_until(std::time::Duration::from_secs(2), || async {
             !client.conns.lock().await.contains_key(&remote)
+        })
+        .await;
+        pump.abort();
+        drop(dummy);
+    }
+
+    #[tokio::test]
+    async fn userspace_recv_survives_icmp_port_unreachable() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let client = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let peer = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let closed = {
+            let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            sock.local_addr().unwrap()
+        };
+        let pump = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                loop {
+                    if client.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        client.connect(closed).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let syn = TcpPacket {
+            src: peer.local,
+            dst: client.local,
+            seq: 1,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 1,
+            options: linux_syn_options(1460, 1, 7),
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        peer.send_raw(&encode(&syn), client.local).await.unwrap();
+        wait_until(std::time::Duration::from_secs(2), || async {
+            client.conns.lock().await.contains_key(&peer.local)
         })
         .await;
         pump.abort();
