@@ -179,7 +179,12 @@ let profile = registry.resolve("my-browser")?;
 
 接入 `tls13::client_handshake_with_profile` 与 `quic::client_with_profile` 即可复用完整握手、证书校验与回落路径，无需修改核心 TLS/QUIC 代码。
 
-`--transport faketcp` 使用仓库内实现的 fake-TCP。报文按 Linux 协议栈构造：TTL 64、IPv4 DF、窗口 64240、SYN 选项顺序 MSS / SACK Permitted / Timestamps / NOP / Window Scale，并维护序列号与确认号。Linux 在具备 `CAP_NET_RAW` 时走原始套接字；Windows 在存在 `WinDivert.dll` 时走 WinDivert。无上述权限时可用 `KAZE_FAKETCP_USERSPACE=1` 在本机用 UDP 承载同样的 IP/TCP 报文，便于测试。服务端与客户端都接受真实线路上的端口段。
+`--transport faketcp` 使用仓库内实现的 fake-TCP，支持跨平台内核 RST 抑制、按 OS 协议栈拟真、RFC 5961 严格 RST 校验、FIN 四次挥手以及被动学习对端 MSS：
+
+- **协议栈外形（`--faketcp-stack <auto|linux|windows|macos>` / `KAZE_FAKETCP_STACK`，默认 `auto`）**：客户端默认跟随 `--profile`（`chrome`/`firefox` 对应 Windows：TTL 128、无 Timestamps、WScale 8、经典 Windows SYN 选项顺序；`safari` 对应 macOS：TTL 64、带 Timestamps、WScale 6；服务端在 `auto` 下默认使用 Linux 栈外形且 SYN-ACK 的 IPv4 IP ID 为 0），可通过 `--faketcp-stack` 强制覆盖。每个连接使用随机递增 IPv4 IP ID、平滑动态接收窗口与按载荷自适应 `PSH`。
+- **自动防火墙（`--auto-firewall` / `--no-auto-firewall` / `KAZE_AUTO_FIREWALL`）**：在原始套接字 / WinDivert 的 raw fake-TCP 模式下**默认开启**（Linux 优先 `nftables`、回退 `iptables`/`ip6tables`，Windows 使用 `netsh advfirewall`，macOS 使用独立 `pf` anchor），幂等插入并在退出时自动清理；用户态测试模式（`KAZE_FAKETCP_USERSPACE=1`）或非 fake-TCP 模式不会安装防火墙规则。无权限或缺少命令时仅输出警告与等效手动规则，不会崩溃。
+- **被动 MSS 学习与黑洞钳制**：握手阶段从对端 `SYN`/`SYN-ACK` 解析并钳制 peer MSS，直接接入 `MtuBudget` 上界；连续 MTU 黑洞触发时自动将外层 PMTU 钳制至 `1200`（或已学到的更小 peer MSS）。
+- Linux 在具备 `CAP_NET_RAW` 时走原始套接字；Windows 在存在 `WinDivert.dll` 时按端口收窄 WinDivert 过滤并重注入非匹配报文，避免影响本机其他 TCP 连接。无上述权限时可用 `KAZE_FAKETCP_USERSPACE=1` 在本机用 UDP 承载同样的 IP/TCP 报文，便于测试。服务端与客户端都接受真实线路上的端口段。
 
 ### Linux TUN
 

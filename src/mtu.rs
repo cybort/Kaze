@@ -4,6 +4,9 @@ use crate::crypto::AEAD_TAG_SIZE;
 use crate::wire::{BEARER_HEADER_SIZE, FEC_HEADER_SIZE, SESSION_HEADER_SIZE};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 
+/// Safe fallback outer PMTU when consecutive MTU blackholes are detected.
+pub const BLACKHOLE_CLAMP_PMTU: usize = 1200;
+
 pub fn carrier_overhead_bytes(carrier_type: &str) -> Result<usize, String> {
     match carrier_type {
         "udp" => Ok(8),
@@ -112,6 +115,52 @@ impl MtuBudget {
             + self.bearer_header
             + inner_len
             + pad_len
+    }
+
+    fn min_inner_payload_bytes(&self) -> usize {
+        if self.obfs_reserve > 0 {
+            64
+        } else {
+            256
+        }
+    }
+
+    fn can_fit_pmtu(&self, candidate_pmtu: usize) -> bool {
+        let mut probe = self.clone();
+        probe.outer_pmtu = candidate_pmtu;
+        probe.max_inner_payload_bytes() >= self.min_inner_payload_bytes()
+    }
+
+    /// Outer IP packet size implied by a passively learned peer TCP MSS.
+    pub fn pmtu_for_peer_mss(&self, peer_mss: u16) -> usize {
+        (peer_mss as usize)
+            .saturating_add(self.ip_header)
+            .saturating_add(self.carrier_header)
+    }
+
+    /// Tighten `outer_pmtu` using a passively learned peer TCP MSS.
+    pub fn apply_peer_mss(&mut self, peer_mss: u16) -> bool {
+        let candidate = self.pmtu_for_peer_mss(peer_mss);
+        if candidate < self.outer_pmtu && self.can_fit_pmtu(candidate) {
+            self.outer_pmtu = candidate;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clamp `outer_pmtu` after repeated MTU blackholes, down to 1200B or a smaller peer MSS.
+    pub fn clamp_for_blackhole(&mut self, peer_mss: Option<u16>) -> bool {
+        let target = match peer_mss {
+            Some(mss) => BLACKHOLE_CLAMP_PMTU.min(self.pmtu_for_peer_mss(mss)),
+            None => BLACKHOLE_CLAMP_PMTU,
+        };
+        if target < self.outer_pmtu && self.can_fit_pmtu(target) {
+            self.outer_pmtu = target;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -319,5 +368,32 @@ impl SizeBlackholeProber {
             }
         }
         PadOrSplit::Pass
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_peer_mss_tightens_outer_pmtu_without_widening() {
+        let mut b = MtuBudget::compute("faketcp", 1450, 20, 64).unwrap();
+        assert!(!b.apply_peer_mss(1460));
+        assert_eq!(b.outer_pmtu, 1450);
+        assert!(b.apply_peer_mss(1300));
+        assert_eq!(b.outer_pmtu, 1340);
+        assert!(!b.apply_peer_mss(1400));
+        assert_eq!(b.outer_pmtu, 1340);
+    }
+
+    #[test]
+    fn blackhole_clamp_respects_1200_and_smaller_peer_mss() {
+        let mut b = MtuBudget::compute("faketcp", 1450, 20, 64).unwrap();
+        assert!(b.clamp_for_blackhole(None));
+        assert_eq!(b.outer_pmtu, BLACKHOLE_CLAMP_PMTU);
+        assert!(!b.clamp_for_blackhole(Some(1400)));
+        assert_eq!(b.outer_pmtu, BLACKHOLE_CLAMP_PMTU);
+        assert!(b.clamp_for_blackhole(Some(1100)));
+        assert_eq!(b.outer_pmtu, 1140);
     }
 }

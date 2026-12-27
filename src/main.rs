@@ -69,6 +69,15 @@ enum Command {
         /// Transport mode: udp, tls, quic, auto, faketcp
         #[arg(long, default_value = "udp",value_parser=["udp","tls","quic","auto","faketcp"])]
         transport: String,
+        /// Manage host firewall RST-suppression rules automatically in raw fake-TCP mode (default: true; KAZE_AUTO_FIREWALL)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool_flag, overrides_with = "no_auto_firewall")]
+        auto_firewall: Option<bool>,
+        /// Disable automatic host firewall RST-suppression rules for raw fake-TCP
+        #[arg(long, default_value_t = false, overrides_with = "auto_firewall")]
+        no_auto_firewall: bool,
+        /// OS TCP stack shape for fake-TCP: auto, linux, windows, macos (defaults to KAZE_FAKETCP_STACK or auto)
+        #[arg(long)]
+        faketcp_stack: Option<String>,
         /// Wire obfuscation mode: none, text, random (alias rand); defaults to KAZE_OBFS or none
         #[arg(long)]
         obfs: Option<String>,
@@ -183,6 +192,15 @@ enum Command {
         /// Handshake camouflage profile: chrome, firefox, safari (defaults to KAZE_PROFILE or chrome)
         #[arg(long)]
         profile: Option<String>,
+        /// Manage host firewall RST-suppression rules automatically in raw fake-TCP mode (default: true; KAZE_AUTO_FIREWALL)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", value_parser = parse_bool_flag, overrides_with = "no_auto_firewall")]
+        auto_firewall: Option<bool>,
+        /// Disable automatic host firewall RST-suppression rules for raw fake-TCP
+        #[arg(long, default_value_t = false, overrides_with = "auto_firewall")]
+        no_auto_firewall: bool,
+        /// OS TCP stack shape for fake-TCP: auto (follows --profile), linux, windows, macos (defaults to KAZE_FAKETCP_STACK or auto)
+        #[arg(long)]
+        faketcp_stack: Option<String>,
         /// Wire obfuscation mode: none, text, random (alias rand); defaults to KAZE_OBFS or none
         #[arg(long)]
         obfs: Option<String>,
@@ -407,6 +425,32 @@ fn resolve_stream_flag(
     } else {
         Ok(true)
     }
+}
+
+fn resolve_auto_firewall_flag(
+    cli_auto_fw: Option<bool>,
+    no_auto_fw: bool,
+    env_val: Option<&str>,
+) -> Result<bool, String> {
+    if no_auto_fw {
+        Ok(false)
+    } else if let Some(v) = cli_auto_fw {
+        Ok(v)
+    } else if let Some(raw) = env_val {
+        parse_bool_flag(raw).map_err(|e| format!("invalid KAZE_AUTO_FIREWALL: {e}"))
+    } else {
+        Ok(true)
+    }
+}
+
+fn resolve_faketcp_stack_arg(
+    cli_stack: Option<String>,
+    env_val: Option<&str>,
+) -> Result<kaze::TcpStackOverride, String> {
+    let raw = cli_stack
+        .or_else(|| env_val.map(ToString::to_string))
+        .unwrap_or_else(|| "auto".to_string());
+    kaze::TcpStackOverride::parse(&raw)
 }
 
 fn resolve_socks5_auth(
@@ -744,6 +788,8 @@ async fn run_server(
     bind: String,
     tls_bind: Option<String>,
     transport: String,
+    auto_firewall: bool,
+    faketcp_stack: kaze::TcpStackOverride,
     obfs: ObfsMode,
     psk: Vec<u8>,
     target: Option<String>,
@@ -785,28 +831,47 @@ async fn run_server(
         cfg.carrier.allow_faketcp = true;
     }
     let mut server_fakes: HashMap<String, Arc<kaze::faketcp::FakeTcp>> = HashMap::new();
+    let mut _firewall_guard = kaze::firewall::FirewallGuard::inactive();
     let (fake_tx, mut fake_rx) = mpsc::channel::<(String, SocketAddr, Vec<u8>)>(512);
     if transport == "faketcp" {
+        let stack = faketcp_stack.resolve_for_server();
         let locals = ports::resolve(&bind).await?;
+        let mut raw_ports = Vec::new();
+        let mut has_v4 = false;
+        let mut has_v6 = false;
         for (i, local) in locals.iter().copied().enumerate() {
-            let ft = Arc::new(kaze::faketcp::FakeTcp::bind(local, locals.clone()).await?);
+            let ft = Arc::new(
+                kaze::faketcp::FakeTcp::bind_with_options(local, Vec::new(), stack, true).await?,
+            );
+            if ft.is_raw() {
+                let bound = ft.local_addr();
+                raw_ports.push(bound.port());
+                if bound.is_ipv6() {
+                    has_v6 = true;
+                } else {
+                    has_v4 = true;
+                }
+            }
             let pid = format!("fake-{i}");
             server_fakes.insert(pid.clone(), ft.clone());
             let tx = fake_tx.clone();
             tokio::spawn(async move {
-                loop {
-                    match ft.recv_frame().await {
-                        Ok((peer, pkt)) => {
-                            if tx.send((pid.clone(), peer, pkt)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                while let Ok((peer, pkt)) = ft.recv_frame().await {
+                    if tx.send((pid.clone(), peer, pkt)).await.is_err() {
+                        break;
                     }
                 }
             });
         }
-        eprintln!("[kaze] server fake-TCP listening on {bind}");
+        if auto_firewall && !raw_ports.is_empty() {
+            _firewall_guard = kaze::firewall::FirewallGuard::install(
+                kaze::firewall::FirewallSpec::new(raw_ports, has_v4, has_v6, true),
+            );
+        }
+        eprintln!(
+            "[kaze] server fake-TCP listening on {bind} (stack={})",
+            stack.kind.as_str()
+        );
     }
     let mut udp = ports::Ports::listen(&bind, matches!(transport.as_str(), "udp" | "auto")).await?;
     if matches!(transport.as_str(), "udp" | "auto") {
@@ -986,6 +1051,11 @@ async fn run_server(
                     }
                     if let Some(st)=sessions.get_mut(&sid){
                         if !st.session.carriers.contains_key(&fake_id){st.session.attach_carrier(fake_id.clone(),"faketcp".into());}
+                        if let Some(ft) = server_fakes.get(&fake_id) {
+                            if let Some(mss) = ft.peer_mss(peer).await.or_else(|| ft.learned_peer_mss()) {
+                                st.session.observe_peer_mss(mss);
+                            }
+                        }
                         st.path_addrs.insert(fake_id.clone(), (0, peer));
                         if st.session.on_packet(pkt,&fake_id,now){
                             flush_server_session(st,&udp,&server_fakes,&mut text_obfs,tun.as_deref(),target.as_deref(),allow_dial,stream_enabled,now).await;
@@ -1200,6 +1270,10 @@ async fn run_server(
             }
         }
     }
+    for ft in server_fakes.values() {
+        ft.close_all().await;
+    }
+    _firewall_guard.cleanup();
     Ok(())
 }
 
@@ -1367,6 +1441,8 @@ async fn run_client(
     server: String,
     tls_server: Option<String>,
     transport: String,
+    auto_firewall: bool,
+    faketcp_stack: kaze::TcpStackOverride,
     obfs: ObfsMode,
     paths: usize,
     psk: Vec<u8>,
@@ -1445,6 +1521,7 @@ async fn run_client(
 
     let mut udp_sockets: HashMap<String, Arc<UdpSocket>> = HashMap::new();
     let mut fake_paths: HashMap<String, Arc<kaze::faketcp::FakeTcp>> = HashMap::new();
+    let mut _client_firewall_guard = kaze::firewall::FirewallGuard::inactive();
     let mut fake_remotes: HashMap<String, SocketAddr> = HashMap::new();
 
     let num_paths = paths.clamp(1, 16);
@@ -1517,37 +1594,63 @@ async fn run_client(
         );
         session.attach_carrier("tls".into(), "quic".into());
     } else if transport == "faketcp" {
+        let stack = faketcp_stack.resolve_for_profile(profile.as_ref());
         let remotes = ports::resolve(&server).await?;
+        let mut raw_ports = Vec::new();
+        let mut has_v4 = false;
+        let mut has_v6 = false;
+        let mut bound_fakes = Vec::new();
         for (i, remote) in remotes.iter().copied().enumerate() {
             let local = if remote.is_ipv4() {
                 "0.0.0.0:0".parse().unwrap()
             } else {
                 "[::]:0".parse().unwrap()
             };
-            let ft =
-                std::sync::Arc::new(kaze::faketcp::FakeTcp::bind(local, remotes.clone()).await?);
+            let ft = std::sync::Arc::new(
+                kaze::faketcp::FakeTcp::bind_with_options(local, vec![remote], stack, false)
+                    .await?,
+            );
+            if ft.is_raw() {
+                let bound = ft.local_addr();
+                raw_ports.push(bound.port());
+                if bound.is_ipv6() {
+                    has_v6 = true;
+                } else {
+                    has_v4 = true;
+                }
+            }
+            bound_fakes.push((i, remote, ft));
+        }
+        if auto_firewall && !raw_ports.is_empty() {
+            _client_firewall_guard = kaze::firewall::FirewallGuard::install(
+                kaze::firewall::FirewallSpec::new(raw_ports, has_v4, has_v6, false),
+            );
+        }
+        for (i, remote, ft) in bound_fakes {
             ft.connect(remote).await?;
             let _ = ft.wait_established(remote).await;
+            if let Some(mss) = ft.learned_peer_mss() {
+                session.observe_peer_mss(mss);
+            }
             let pid = format!("fake-{i}");
             session.attach_carrier(pid.clone(), "faketcp".into());
             let tx = udp_in_tx.clone();
             let ft2 = ft.clone();
             let pid2 = pid.clone();
             tokio::spawn(async move {
-                loop {
-                    match ft2.recv_frame().await {
-                        Ok((_, pkt)) => {
-                            if tx.send((pid2.clone(), pkt)).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
+                while let Ok((_, pkt)) = ft2.recv_frame().await {
+                    if tx.send((pid2.clone(), pkt)).await.is_err() {
+                        break;
                     }
                 }
             });
             fake_paths.insert(pid.clone(), ft);
             fake_remotes.insert(pid, remote);
         }
+        eprintln!(
+            "[kaze] client fake-TCP connected to {server} (stack={})",
+            stack.kind.as_str()
+        );
     } else if transport != "udp" {
         let remotes = ports::resolve(&tls_server.clone().unwrap_or_else(|| server.clone())).await?;
         let mut last_err = "TLS connect failed".to_string();
@@ -2081,10 +2184,18 @@ async fn run_client(
         });
         println!("{}", serde_json::to_string(&out).unwrap());
         if recv_n == 0 {
+            for ft in fake_paths.values() {
+                ft.close_all().await;
+            }
+            _client_firewall_guard.cleanup();
             return Err("no benchmark echoes".into());
         }
     }
 
+    for ft in fake_paths.values() {
+        ft.close_all().await;
+    }
+    _client_firewall_guard.cleanup();
     Ok(())
 }
 
@@ -2226,6 +2337,9 @@ async fn main() {
             bind,
             tls_bind,
             transport,
+            auto_firewall,
+            no_auto_firewall,
+            faketcp_stack,
             obfs,
             psk,
             target,
@@ -2245,16 +2359,28 @@ async fn main() {
             max_mbps,
         } => {
             let env_stream = std::env::var("KAZE_STREAM").ok();
+            let env_auto_fw = std::env::var("KAZE_AUTO_FIREWALL").ok();
+            let env_stack = std::env::var("KAZE_FAKETCP_STACK").ok();
             match (
                 resolve_psk(psk),
                 resolve_obfs_arg(obfs),
                 resolve_stream_flag(stream, no_stream, env_stream.as_deref()),
+                resolve_auto_firewall_flag(auto_firewall, no_auto_firewall, env_auto_fw.as_deref()),
+                resolve_faketcp_stack_arg(faketcp_stack, env_stack.as_deref()),
             ) {
-                (Ok(psk_bytes), Ok(obfs_mode), Ok(stream_enabled)) => {
+                (
+                    Ok(psk_bytes),
+                    Ok(obfs_mode),
+                    Ok(stream_enabled),
+                    Ok(auto_fw_enabled),
+                    Ok(stack_override),
+                ) => {
                     run_server(
                         bind,
                         tls_bind,
                         transport,
+                        auto_fw_enabled,
+                        stack_override,
                         obfs_mode,
                         psk_bytes,
                         target,
@@ -2274,7 +2400,11 @@ async fn main() {
                     )
                     .await
                 }
-                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+                (Err(e), _, _, _, _)
+                | (_, Err(e), _, _, _)
+                | (_, _, Err(e), _, _)
+                | (_, _, _, Err(e), _)
+                | (_, _, _, _, Err(e)) => Err(e),
             }
         }
         Command::Client {
@@ -2298,6 +2428,9 @@ async fn main() {
             ca,
             server_name,
             profile,
+            auto_firewall,
+            no_auto_firewall,
+            faketcp_stack,
             obfs,
             memory,
             metrics,
@@ -2310,6 +2443,8 @@ async fn main() {
             mbps,
         } => {
             let env_stream = std::env::var("KAZE_STREAM").ok();
+            let env_auto_fw = std::env::var("KAZE_AUTO_FIREWALL").ok();
+            let env_stack = std::env::var("KAZE_FAKETCP_STACK").ok();
             let tproxy_addr = resolve_opt_env(tproxy, "KAZE_TPROXY");
             let redir_addr = resolve_opt_env(redir, "KAZE_REDIR");
             match (
@@ -2318,6 +2453,8 @@ async fn main() {
                 resolve_obfs_arg(obfs),
                 resolve_stream_flag(stream, no_stream, env_stream.as_deref()),
                 resolve_socks5_auth(socks5_user, socks5_pass),
+                resolve_auto_firewall_flag(auto_firewall, no_auto_firewall, env_auto_fw.as_deref()),
+                resolve_faketcp_stack_arg(faketcp_stack, env_stack.as_deref()),
             ) {
                 (
                     Ok(psk_bytes),
@@ -2325,11 +2462,15 @@ async fn main() {
                     Ok(obfs_mode),
                     Ok(stream_enabled),
                     Ok(socks5_auth),
+                    Ok(auto_fw_enabled),
+                    Ok(stack_override),
                 ) => {
                     run_client(
                         server,
                         tls_server,
                         transport,
+                        auto_fw_enabled,
+                        stack_override,
                         obfs_mode,
                         paths,
                         psk_bytes,
@@ -2358,11 +2499,13 @@ async fn main() {
                     )
                     .await
                 }
-                (Err(e), _, _, _, _)
-                | (_, Err(e), _, _, _)
-                | (_, _, Err(e), _, _)
-                | (_, _, _, Err(e), _)
-                | (_, _, _, _, Err(e)) => Err(e),
+                (Err(e), _, _, _, _, _, _)
+                | (_, Err(e), _, _, _, _, _)
+                | (_, _, Err(e), _, _, _, _)
+                | (_, _, _, Err(e), _, _, _)
+                | (_, _, _, _, Err(e), _, _)
+                | (_, _, _, _, _, Err(e), _)
+                | (_, _, _, _, _, _, Err(e)) => Err(e),
             }
         }
     };
@@ -2470,6 +2613,54 @@ mod cli_tests {
                 assert_eq!(socks5.as_deref(), Some("127.0.0.1:1080"));
                 assert_eq!(socks5_user.as_deref(), Some("alice"));
                 assert_eq!(socks5_pass.as_deref(), Some("secret"));
+            }
+            _ => panic!("expected Client"),
+        }
+    }
+
+    #[test]
+    fn auto_firewall_and_faketcp_stack_flags_and_defaults() {
+        assert!(resolve_auto_firewall_flag(None, false, None).unwrap());
+        assert!(!resolve_auto_firewall_flag(None, false, Some("0")).unwrap());
+        assert!(!resolve_auto_firewall_flag(None, false, Some("false")).unwrap());
+        assert!(resolve_auto_firewall_flag(Some(true), false, Some("0")).unwrap());
+        assert!(!resolve_auto_firewall_flag(None, true, Some("1")).unwrap());
+        assert!(resolve_auto_firewall_flag(None, false, Some("nope")).is_err());
+
+        assert_eq!(
+            resolve_faketcp_stack_arg(None, None).unwrap(),
+            kaze::TcpStackOverride::Auto
+        );
+        assert_eq!(
+            resolve_faketcp_stack_arg(None, Some("macos")).unwrap(),
+            kaze::TcpStackOverride::Macos
+        );
+        assert_eq!(
+            resolve_faketcp_stack_arg(Some("linux".into()), Some("windows")).unwrap(),
+            kaze::TcpStackOverride::Linux
+        );
+        assert!(resolve_faketcp_stack_arg(Some("bsd".into()), None).is_err());
+
+        match parse_client(&[
+            "--transport",
+            "faketcp",
+            "--no-auto-firewall",
+            "--faketcp-stack",
+            "macos",
+        ]) {
+            Command::Client {
+                auto_firewall,
+                no_auto_firewall,
+                faketcp_stack,
+                ..
+            } => {
+                assert!(
+                    !resolve_auto_firewall_flag(auto_firewall, no_auto_firewall, None).unwrap()
+                );
+                assert_eq!(
+                    resolve_faketcp_stack_arg(faketcp_stack, None).unwrap(),
+                    kaze::TcpStackOverride::Macos
+                );
             }
             _ => panic!("expected Client"),
         }

@@ -1213,3 +1213,30 @@ fn bulk_ack_coalescing_and_interactive_path() {
         assert_eq!(x.streams[&3].pinned_path_id.as_deref(), Some("udp-0"));
     }
 }
+
+#[test]
+fn faketcp_peer_mss_and_blackhole_clamp_update_session_mtu_budget() {
+    let mut cfg = KazeConfig::new(vec![0x33u8; 32]).unwrap();
+    cfg.carrier.allow_faketcp = true;
+    let mut sess = KazeSession::new(true, cfg, Some(0x9999), cap::ALL, true, None);
+    sess.attach_carrier("fake-0".into(), "faketcp".into());
+    sess.activate("fake-0");
+    assert_eq!(sess.mtu_budget.outer_pmtu, 1450);
+
+    // Passive peer MSS of 1300B tightens outer PMTU to 1300 + 20 (IPv4) + 20 (TCP) = 1340B
+    sess.observe_peer_mss(1300);
+    assert_eq!(sess.peer_mss, Some(1300));
+    assert_eq!(sess.mtu_budget.outer_pmtu, 1340);
+
+    // Re-activating carrier preserves learned peer MSS constraint
+    sess.activate("fake-0");
+    assert_eq!(sess.mtu_budget.outer_pmtu, 1340);
+
+    // Explicit blackhole clamp drops outer PMTU down to 1200B (or smaller peer MSS)
+    assert!(sess.mtu_budget.clamp_for_blackhole(sess.peer_mss));
+    assert_eq!(sess.mtu_budget.outer_pmtu, 1200);
+
+    // Smaller learned peer MSS tightens further below 1200B
+    sess.observe_peer_mss(1100);
+    assert_eq!(sess.mtu_budget.outer_pmtu, 1140);
+}

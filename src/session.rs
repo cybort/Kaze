@@ -164,6 +164,8 @@ pub struct KazeSession {
     pub memory_store: PathMemoryStore,
     pub mtu_budget: MtuBudget,
     pub prober: SizeBlackholeProber,
+    pub peer_mss: Option<u16>,
+    consecutive_blackholes: usize,
 
     // Bearers
     pub datagram_bearer: DatagramBearer,
@@ -301,6 +303,8 @@ impl KazeSession {
             memory_store: memory,
             mtu_budget,
             prober,
+            peer_mss: None,
+            consecutive_blackholes: 0,
             datagram_bearer,
             streams: BTreeMap::new(),
             pending_acks: BTreeMap::new(),
@@ -409,19 +413,36 @@ impl KazeSession {
                 path.trial.stale = path.path_id != pid;
             }
         }
-        if let Ok(b) = MtuBudget::compute_with_obfs(
+        if let Ok(mut b) = MtuBudget::compute_with_obfs(
             &kind,
             self.cfg.mtu.outer_pmtu,
             self.cfg.mtu.ip_header_bytes,
             self.cfg.mtu.pad_reserve_bytes,
             self.cfg.mtu.obfs_reserve_bytes,
         ) {
+            if let Some(mss) = self.peer_mss {
+                b.apply_peer_mss(mss);
+            }
+            if self.consecutive_blackholes >= 3 {
+                b.clamp_for_blackhole(self.peer_mss);
+            }
             self.mtu_budget = b;
         }
     }
 
+    /// Apply a passively learned peer TCP MSS to this session's MTU budget.
+    pub fn observe_peer_mss(&mut self, peer_mss: u16) {
+        let next = match self.peer_mss {
+            Some(cur) => cur.min(peer_mss),
+            None => peer_mss,
+        };
+        self.peer_mss = Some(next);
+        self.mtu_budget.apply_peer_mss(next);
+    }
+
     pub fn network_changed(&mut self) {
         self.prober.blackhole_ranges.clear();
+        self.consecutive_blackholes = 0;
         self.pending_probes.clear();
         self.probe_pair = None;
         self.prober.reset();
@@ -2085,7 +2106,18 @@ impl KazeSession {
         if let Some((target, control, size)) = self.probe_pair.take() {
             if self.pending_probes.get(&control).copied().unwrap_or(false) {
                 let delivered = self.pending_probes.get(&target).copied().unwrap_or(false);
+                let prev_ranges = self.prober.blackhole_ranges.len();
                 self.prober.record_probe_outcome(size, delivered);
+                if delivered {
+                    self.consecutive_blackholes = 0;
+                } else {
+                    self.consecutive_blackholes += 1;
+                    if self.consecutive_blackholes >= 3
+                        || self.prober.blackhole_ranges.len() > prev_ranges
+                    {
+                        self.mtu_budget.clamp_for_blackhole(self.peer_mss);
+                    }
+                }
             }
             self.pending_probes.clear();
         }

@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod faketcp;
 pub mod fallback;
 pub mod fec;
+pub mod firewall;
 pub mod metrics;
 pub mod mtu;
 pub mod obfs;
@@ -23,7 +24,8 @@ pub mod wire;
 
 pub use config::KazeConfig;
 pub use profile::{
-    ChromeProfile, FirefoxProfile, HandshakeProfile, ProfileRegistry, SafariProfile,
+    ChromeProfile, FirefoxProfile, HandshakeProfile, ProfileRegistry, SafariProfile, TcpStackKind,
+    TcpStackOverride, TcpStackProfile,
 };
 pub use session::KazeSession;
 pub use wire::cap;

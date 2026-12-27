@@ -1,6 +1,8 @@
-//! Self-contained fake-TCP: Linux-shaped IPv4/IPv6 + TCP headers and a userspace state machine.
+//! Self-contained fake-TCP: OS-shaped IPv4/IPv6 + TCP headers and a userspace state machine.
+use crate::profile::{TcpStackKind, TcpStackProfile};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
@@ -10,6 +12,11 @@ pub const TCP_ACK: u8 = 0x10;
 pub const TCP_PSH: u8 = 0x08;
 pub const TCP_FIN: u8 = 0x01;
 pub const TCP_RST: u8 = 0x04;
+
+const DEFAULT_MSS_V4: u16 = 1460;
+const DEFAULT_MSS_V6: u16 = 1440;
+const MIN_PEER_MSS: u16 = 536;
+const CHALLENGE_ACK_MAX_PER_SEC: u32 = 10;
 
 #[derive(Clone, Debug)]
 pub struct TcpPacket {
@@ -21,20 +28,14 @@ pub struct TcpPacket {
     pub window: u16,
     pub ttl: u8,
     pub df: bool,
+    pub ip_id: u16,
     pub options: Vec<u8>,
     pub payload: Vec<u8>,
     pub ipv6: bool,
 }
 
 pub fn linux_syn_options(mss: u16, tsval: u32, wscale: u8) -> Vec<u8> {
-    let mut o = Vec::new();
-    o.extend_from_slice(&[2, 4]);
-    o.extend_from_slice(&mss.to_be_bytes());
-    o.extend_from_slice(&[4, 2, 8, 10]);
-    o.extend_from_slice(&tsval.to_be_bytes());
-    o.extend_from_slice(&0u32.to_be_bytes());
-    o.extend_from_slice(&[1, 3, 3, wscale]);
-    o
+    linux_syn_options_ack(mss, tsval, 0, wscale)
 }
 
 pub fn linux_synack_options(mss: u16, tsval: u32, tsecr: u32, wscale: u8) -> Vec<u8> {
@@ -42,13 +43,35 @@ pub fn linux_synack_options(mss: u16, tsval: u32, tsecr: u32, wscale: u8) -> Vec
 }
 
 fn linux_syn_options_ack(mss: u16, tsval: u32, tsecr: u32, wscale: u8) -> Vec<u8> {
-    let mut o = Vec::new();
+    // Linux SYN/SYN-ACK: MSS, SACK_PERM, TS, NOP, WScale (20 bytes, 4-byte aligned)
+    let mut o = Vec::with_capacity(20);
     o.extend_from_slice(&[2, 4]);
     o.extend_from_slice(&mss.to_be_bytes());
     o.extend_from_slice(&[4, 2, 8, 10]);
     o.extend_from_slice(&tsval.to_be_bytes());
     o.extend_from_slice(&tsecr.to_be_bytes());
     o.extend_from_slice(&[1, 3, 3, wscale]);
+    o
+}
+
+pub fn windows_syn_options(mss: u16, wscale: u8) -> Vec<u8> {
+    // Windows SYN/SYN-ACK: MSS, NOP, WScale, NOP, NOP, SACK_PERM (12 bytes, no TS)
+    let mut o = Vec::with_capacity(12);
+    o.extend_from_slice(&[2, 4]);
+    o.extend_from_slice(&mss.to_be_bytes());
+    o.extend_from_slice(&[1, 3, 3, wscale, 1, 1, 4, 2]);
+    o
+}
+
+pub fn macos_syn_options(mss: u16, tsval: u32, tsecr: u32, wscale: u8) -> Vec<u8> {
+    // macOS SYN/SYN-ACK: MSS, NOP, WScale, NOP, NOP, TS, SACK_PERM, EOL, EOL (24 bytes)
+    let mut o = Vec::with_capacity(24);
+    o.extend_from_slice(&[2, 4]);
+    o.extend_from_slice(&mss.to_be_bytes());
+    o.extend_from_slice(&[1, 3, 3, wscale, 1, 1, 8, 10]);
+    o.extend_from_slice(&tsval.to_be_bytes());
+    o.extend_from_slice(&tsecr.to_be_bytes());
+    o.extend_from_slice(&[4, 2, 0, 0]);
     o
 }
 
@@ -57,6 +80,204 @@ pub fn linux_established_options(tsval: u32, tsecr: u32) -> Vec<u8> {
     o.extend_from_slice(&tsval.to_be_bytes());
     o.extend_from_slice(&tsecr.to_be_bytes());
     o
+}
+
+pub fn syn_options_for_stack(stack: TcpStackProfile, mss: u16, tsval: u32) -> Vec<u8> {
+    match stack.kind {
+        TcpStackKind::Linux => linux_syn_options(mss, tsval, stack.window_scale),
+        TcpStackKind::Windows => windows_syn_options(mss, stack.window_scale),
+        TcpStackKind::Macos => macos_syn_options(mss, tsval, 0, stack.window_scale),
+    }
+}
+
+pub fn synack_options_for_stack(
+    stack: TcpStackProfile,
+    mss: u16,
+    tsval: u32,
+    tsecr: u32,
+) -> Vec<u8> {
+    match stack.kind {
+        TcpStackKind::Linux => linux_synack_options(mss, tsval, tsecr, stack.window_scale),
+        TcpStackKind::Windows => windows_syn_options(mss, stack.window_scale),
+        TcpStackKind::Macos => macos_syn_options(mss, tsval, tsecr, stack.window_scale),
+    }
+}
+
+pub fn established_options_for_stack(stack: TcpStackProfile, tsval: u32, tsecr: u32) -> Vec<u8> {
+    if stack.timestamps {
+        linux_established_options(tsval, tsecr)
+    } else {
+        Vec::new()
+    }
+}
+
+/// Decide whether to set TCP PSH on an outgoing data segment.
+///
+/// Small/tail segments carry PSH; continuous full-MSS segments only set PSH
+/// periodically so bulk transfers do not stamp PSH on every packet.
+pub fn should_set_psh(payload_len: usize, mss: u16, consecutive_full_segments: u32) -> bool {
+    if payload_len == 0 {
+        return false;
+    }
+    let full_threshold = (mss as usize).saturating_sub(64).max(256);
+    if payload_len < full_threshold {
+        true
+    } else {
+        (consecutive_full_segments + 1).is_multiple_of(4)
+    }
+}
+
+/// RFC 5961 §3.2 RST validation outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RstAction {
+    /// Sequence number equals RCV.NXT: reset the connection.
+    Accept,
+    /// Sequence number lies within the receive window but != RCV.NXT: send Challenge ACK.
+    ChallengeAck,
+    /// Sequence number is outside the receive window: silently drop.
+    Drop,
+}
+
+pub fn validate_rst_rfc5961(seq: u32, rcv_nxt: u32, rcv_wnd: u32) -> RstAction {
+    if seq == rcv_nxt {
+        return RstAction::Accept;
+    }
+    let offset = seq.wrapping_sub(rcv_nxt);
+    if offset < rcv_wnd {
+        RstAction::ChallengeAck
+    } else {
+        RstAction::Drop
+    }
+}
+
+/// Extract the TCP MSS option (Kind 2, Length 4) from a raw TCP options buffer.
+pub fn extract_mss(opts: &[u8]) -> Option<u16> {
+    let mut i = 0;
+    while i < opts.len() {
+        match opts[i] {
+            0 => break,
+            1 => i += 1,
+            2 if i + 3 < opts.len() && opts[i + 1] == 4 => {
+                return Some(u16::from_be_bytes([opts[i + 2], opts[i + 3]]));
+            }
+            _ if i + 1 < opts.len() => {
+                let len = opts[i + 1] as usize;
+                if len < 2 || i + len > opts.len() {
+                    break;
+                }
+                i += len;
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
+/// Clamp a peer-advertised TCP MSS into a safe operating range.
+pub fn clamp_peer_mss(mss: u16, ipv6: bool) -> u16 {
+    let max_mss = if ipv6 { DEFAULT_MSS_V6 } else { DEFAULT_MSS_V4 };
+    mss.clamp(MIN_PEER_MSS, max_mss)
+}
+
+/// Allocate a real non-zero ephemeral local port for raw fake-TCP client sockets.
+pub fn allocate_ephemeral_port(
+    local: SocketAddr,
+) -> Result<(SocketAddr, std::net::UdpSocket), String> {
+    let guard = std::net::UdpSocket::bind(local)
+        .map_err(|e| format!("allocate ephemeral fake-tcp port on {local}: {e}"))?;
+    let bound = guard
+        .local_addr()
+        .map_err(|e| format!("query ephemeral fake-tcp port: {e}"))?;
+    if bound.port() == 0 {
+        return Err("OS returned port 0 for ephemeral fake-tcp bind".into());
+    }
+    Ok((SocketAddr::new(local.ip(), bound.port()), guard))
+}
+
+fn resolve_local_source(local: SocketAddr, remote: SocketAddr) -> SocketAddr {
+    if !local.ip().is_unspecified() {
+        return local;
+    }
+    let probe_bind = if remote.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    if let Ok(sock) = std::net::UdpSocket::bind(probe_bind) {
+        if sock.connect(remote).is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return SocketAddr::new(addr.ip(), local.port());
+            }
+        }
+    }
+    let fallback_ip = if remote.is_ipv6() {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    SocketAddr::new(fallback_ip, local.port())
+}
+
+/// Build a narrow WinDivert filter expression scoped to this fake-TCP instance.
+pub fn build_windivert_filter(
+    local: SocketAddr,
+    remotes: &[SocketAddr],
+    is_server: bool,
+) -> String {
+    let fam = if local.is_ipv6() { "ipv6" } else { "ip" };
+    let mut clauses = vec!["inbound".to_string(), "tcp".to_string(), fam.to_string()];
+    if local.port() != 0 {
+        clauses.push(format!("tcp.DstPort == {}", local.port()));
+    }
+    if !local.ip().is_unspecified() {
+        clauses.push(format!("{fam}.DstAddr == {}", local.ip()));
+    }
+    if !is_server && !remotes.is_empty() {
+        let peer_clauses: Vec<String> = remotes
+            .iter()
+            .filter(|r| r.is_ipv6() == local.is_ipv6())
+            .map(|r| {
+                if r.ip().is_unspecified() {
+                    format!("tcp.SrcPort == {}", r.port())
+                } else {
+                    format!(
+                        "({fam}.SrcAddr == {} and tcp.SrcPort == {})",
+                        r.ip(),
+                        r.port()
+                    )
+                }
+            })
+            .collect();
+        if !peer_clauses.is_empty() {
+            clauses.push(format!("({})", peer_clauses.join(" or ")));
+        }
+    }
+    clauses.join(" and ")
+}
+
+/// Decide whether an intercepted WinDivert TCP packet belongs to this fake-TCP instance.
+/// Non-matching packets MUST be reinjected unchanged.
+pub fn windivert_should_accept(
+    pkt: &TcpPacket,
+    local: SocketAddr,
+    remotes: &[SocketAddr],
+    is_server: bool,
+) -> bool {
+    if pkt.ipv6 != local.is_ipv6() {
+        return false;
+    }
+    if local.port() != 0 && pkt.dst.port() != local.port() {
+        return false;
+    }
+    if !local.ip().is_unspecified() && pkt.dst.ip() != local.ip() {
+        return false;
+    }
+    if !is_server && !remotes.is_empty() {
+        return remotes.iter().any(|r| {
+            r.port() == pkt.src.port() && (r.ip().is_unspecified() || r.ip() == pkt.src.ip())
+        });
+    }
+    true
 }
 
 fn checksum(data: &[u8]) -> u16 {
@@ -76,25 +297,26 @@ fn checksum(data: &[u8]) -> u16 {
 }
 
 pub fn encode(pkt: &TcpPacket) -> Vec<u8> {
-    let mut tcp = Vec::new();
+    let padded_opt_len = (pkt.options.len() + 3) & !3;
+    let mut tcp = Vec::with_capacity(20 + padded_opt_len + pkt.payload.len());
     tcp.extend_from_slice(&pkt.src.port().to_be_bytes());
     tcp.extend_from_slice(&pkt.dst.port().to_be_bytes());
     tcp.extend_from_slice(&pkt.seq.to_be_bytes());
     tcp.extend_from_slice(&pkt.ack.to_be_bytes());
-    let off = ((20 + pkt.options.len()) / 4) as u8;
+    let off = ((20 + padded_opt_len) / 4) as u8;
     tcp.push(off << 4);
     tcp.push(pkt.flags);
     tcp.extend_from_slice(&pkt.window.to_be_bytes());
     tcp.extend_from_slice(&0u16.to_be_bytes());
     tcp.extend_from_slice(&0u16.to_be_bytes());
     tcp.extend_from_slice(&pkt.options);
-    while tcp.len() % 4 != 0 {
+    while tcp.len() < 20 + padded_opt_len {
         tcp.push(0);
     }
     tcp.extend_from_slice(&pkt.payload);
     match (pkt.src.ip(), pkt.dst.ip()) {
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
-            let mut pseudo = Vec::new();
+            let mut pseudo = Vec::with_capacity(12 + tcp.len());
             pseudo.extend_from_slice(&src.octets());
             pseudo.extend_from_slice(&dst.octets());
             pseudo.extend_from_slice(&[0, 6]);
@@ -102,9 +324,10 @@ pub fn encode(pkt: &TcpPacket) -> Vec<u8> {
             pseudo.extend_from_slice(&tcp);
             let csum = checksum(&pseudo);
             tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-            let mut ip = vec![0x45, 0];
+            let mut ip = Vec::with_capacity(20 + tcp.len());
+            ip.extend_from_slice(&[0x45, 0]);
             ip.extend_from_slice(&((20 + tcp.len()) as u16).to_be_bytes());
-            ip.extend_from_slice(&0x1234u16.to_be_bytes());
+            ip.extend_from_slice(&pkt.ip_id.to_be_bytes());
             ip.extend_from_slice(&(if pkt.df { 0x4000u16 } else { 0 }).to_be_bytes());
             ip.push(pkt.ttl);
             ip.push(6);
@@ -117,7 +340,7 @@ pub fn encode(pkt: &TcpPacket) -> Vec<u8> {
             ip
         }
         (IpAddr::V6(src), IpAddr::V6(dst)) => {
-            let mut pseudo = Vec::new();
+            let mut pseudo = Vec::with_capacity(40 + tcp.len());
             pseudo.extend_from_slice(&src.octets());
             pseudo.extend_from_slice(&dst.octets());
             pseudo.extend_from_slice(&(tcp.len() as u32).to_be_bytes());
@@ -125,7 +348,8 @@ pub fn encode(pkt: &TcpPacket) -> Vec<u8> {
             pseudo.extend_from_slice(&tcp);
             let csum = checksum(&pseudo);
             tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-            let mut ip = vec![0x60, 0, 0, 0];
+            let mut ip = Vec::with_capacity(40 + tcp.len());
+            ip.extend_from_slice(&[0x60, 0, 0, 0]);
             ip.extend_from_slice(&(tcp.len() as u16).to_be_bytes());
             ip.push(6);
             ip.push(pkt.ttl);
@@ -142,13 +366,17 @@ pub fn decode(raw: &[u8]) -> Result<TcpPacket, &'static str> {
     if raw.is_empty() {
         return Err("empty");
     }
-    let (ipv6, hdr, src, dst, ttl, df) = if raw[0] >> 4 == 4 {
+    let (ipv6, hdr, src, dst, ttl, df, ip_id) = if raw[0] >> 4 == 4 {
         if raw.len() < 20 {
             return Err("short ipv4");
         }
         let ihl = ((raw[0] & 0x0f) as usize) * 4;
+        if ihl < 20 || raw.len() < ihl {
+            return Err("short ipv4");
+        }
         let src = Ipv4Addr::new(raw[12], raw[13], raw[14], raw[15]);
         let dst = Ipv4Addr::new(raw[16], raw[17], raw[18], raw[19]);
+        let ip_id = u16::from_be_bytes([raw[4], raw[5]]);
         (
             false,
             ihl,
@@ -156,6 +384,7 @@ pub fn decode(raw: &[u8]) -> Result<TcpPacket, &'static str> {
             IpAddr::V4(dst),
             raw[8],
             raw[6] & 0x40 != 0,
+            ip_id,
         )
     } else if raw[0] >> 4 == 6 {
         if raw.len() < 40 {
@@ -172,6 +401,7 @@ pub fn decode(raw: &[u8]) -> Result<TcpPacket, &'static str> {
             IpAddr::V6(Ipv6Addr::from(d)),
             raw[7],
             true,
+            0,
         )
     } else {
         return Err("not ip");
@@ -197,6 +427,7 @@ pub fn decode(raw: &[u8]) -> Result<TcpPacket, &'static str> {
         window: u16::from_be_bytes([tcp[14], tcp[15]]),
         ttl,
         df,
+        ip_id,
         options: tcp[20..off].to_vec(),
         payload: tcp[off..].to_vec(),
         ipv6,
@@ -240,6 +471,8 @@ enum State {
     SynSent,
     SynRecv,
     Established,
+    FinWait1,
+    LastAck,
 }
 
 struct Conn {
@@ -247,7 +480,83 @@ struct Conn {
     snd_nxt: u32,
     rcv_nxt: u32,
     ts_recent: u32,
+    ip_id: u16,
+    current_window: u16,
+    peer_mss: Option<u16>,
+    consecutive_full_segments: u32,
+    challenge_ack_window_start: std::time::Instant,
+    challenge_acks_sent: u32,
     created: std::time::Instant,
+}
+
+impl Conn {
+    fn new(
+        state: State,
+        snd_nxt: u32,
+        rcv_nxt: u32,
+        ts_recent: u32,
+        stack: TcpStackProfile,
+    ) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            state,
+            snd_nxt,
+            rcv_nxt,
+            ts_recent,
+            ip_id: rand::random::<u16>() | 1,
+            current_window: stack.initial_window,
+            peer_mss: None,
+            consecutive_full_segments: 0,
+            challenge_ack_window_start: now,
+            challenge_acks_sent: 0,
+            created: now,
+        }
+    }
+
+    fn next_ip_id(&mut self, is_synack: bool, stack: TcpStackProfile) -> u16 {
+        if is_synack && stack.synack_zero_ip_id {
+            return 0;
+        }
+        self.ip_id = self.ip_id.wrapping_add(1);
+        if self.ip_id == 0 {
+            self.ip_id = 1;
+        }
+        self.ip_id
+    }
+
+    fn next_window(&mut self, stack: TcpStackProfile, backlog: usize) -> u16 {
+        let base = i32::from(stack.initial_window);
+        let pressure = (backlog as i32).min(64) * 256;
+        let jitter = (i32::from(rand::random::<u8>()) - 128) * 2;
+        let target = (base - pressure + jitter).clamp(4096, 65535);
+        let cur = i32::from(self.current_window);
+        let delta = (target - cur).clamp(-512, 512);
+        let mut next = (cur + delta).clamp(4096, 65535) as u16;
+        if next == self.current_window {
+            next = if next > 4096 + 64 {
+                next - 64
+            } else {
+                next + 64
+            };
+        }
+        self.current_window = next;
+        next
+    }
+
+    fn allow_challenge_ack(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        if now.duration_since(self.challenge_ack_window_start) >= std::time::Duration::from_secs(1)
+        {
+            self.challenge_ack_window_start = now;
+            self.challenge_acks_sent = 0;
+        }
+        if self.challenge_acks_sent >= CHALLENGE_ACK_MAX_PER_SEC {
+            false
+        } else {
+            self.challenge_acks_sent += 1;
+            true
+        }
+    }
 }
 
 const MAX_HALF_OPEN: usize = 64;
@@ -255,7 +564,11 @@ const HALF_OPEN_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct FakeTcp {
     local: SocketAddr,
+    stack: TcpStackProfile,
+    is_raw: bool,
+    _port_guard: Option<std::net::UdpSocket>,
     conns: Mutex<HashMap<SocketAddr, Conn>>,
+    min_peer_mss: AtomicU16,
     wire: Wire,
     inbox: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
 }
@@ -272,21 +585,58 @@ struct RawIo {
     ipv6: bool,
     #[cfg(windows)]
     handle: isize,
+    #[cfg(windows)]
+    local: SocketAddr,
+    #[cfg(windows)]
+    remotes: Vec<SocketAddr>,
+    #[cfg(windows)]
+    is_server: bool,
+}
+
+impl Drop for RawIo {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::close(self.fd);
+        }
+        #[cfg(windows)]
+        {
+            let _ = windivert_close(self.handle);
+        }
+    }
 }
 
 impl FakeTcp {
     pub async fn bind(local: SocketAddr, remotes: Vec<SocketAddr>) -> Result<Self, String> {
+        Self::bind_with_options(local, remotes, TcpStackProfile::linux(), false).await
+    }
+
+    pub async fn bind_with_options(
+        local: SocketAddr,
+        remotes: Vec<SocketAddr>,
+        stack: TcpStackProfile,
+        is_server: bool,
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel(512);
-        let wire = if raw_available() {
-            let raw = RawIo::open(local.is_ipv6())?;
+        let mut port_guard = None;
+        let (wire, bound_local, is_raw) = if raw_available() {
+            let effective_local = if local.port() == 0 {
+                let (assigned, guard) = allocate_ephemeral_port(local)?;
+                port_guard = Some(guard);
+                assigned
+            } else {
+                local
+            };
+            let raw = RawIo::open(effective_local, &remotes, is_server)?;
             raw.spawn_recv(tx.clone());
-            Wire::Raw(raw)
+            (Wire::Raw(raw), effective_local, true)
         } else {
             let sock = Arc::new(
                 UdpSocket::bind(local)
                     .await
                     .map_err(|e| format!("faketcp bind {local}: {e}"))?,
             );
+            let bound = sock.local_addr().unwrap_or(local);
             let sock2 = sock.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -296,47 +646,95 @@ impl FakeTcp {
                     }
                 }
             });
-            Wire::Udp(sock)
+            (Wire::Udp(sock), bound, false)
         };
-        let local = match &wire {
-            Wire::Udp(sock) => sock.local_addr().unwrap_or(local),
-            Wire::Raw(_) => local,
-        };
-        let _ = remotes;
         Ok(Self {
-            local,
+            local: bound_local,
+            stack,
+            is_raw,
+            _port_guard: port_guard,
             conns: Mutex::new(HashMap::new()),
+            min_peer_mss: AtomicU16::new(0),
             wire,
             inbox: Mutex::new(rx),
         })
     }
 
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local
+    }
+
+    pub fn is_raw(&self) -> bool {
+        self.is_raw
+    }
+
+    pub fn stack(&self) -> TcpStackProfile {
+        self.stack
+    }
+
+    pub fn learned_peer_mss(&self) -> Option<u16> {
+        let v = self.min_peer_mss.load(Ordering::Relaxed);
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    pub async fn peer_mss(&self, remote: SocketAddr) -> Option<u16> {
+        self.conns
+            .lock()
+            .await
+            .get(&remote)
+            .and_then(|c| c.peer_mss)
+    }
+
+    fn record_peer_mss(&self, mss: u16) {
+        let mut cur = self.min_peer_mss.load(Ordering::Relaxed);
+        while cur == 0 || mss < cur {
+            match self.min_peer_mss.compare_exchange_weak(
+                cur,
+                mss,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
     pub async fn connect(&self, remote: SocketAddr) -> Result<(), String> {
         let seq = rand::random::<u32>() | 1;
         let ts = now_ts();
+        let mss = if remote.is_ipv6() {
+            DEFAULT_MSS_V6
+        } else {
+            DEFAULT_MSS_V4
+        };
+        let mut conn = Conn::new(State::SynSent, seq.wrapping_add(1), 0, 0, self.stack);
+        let ip_id = conn.next_ip_id(false, self.stack);
+        let window = conn.current_window;
+        let src = if self.is_raw {
+            resolve_local_source(self.local, remote)
+        } else {
+            self.local
+        };
         let pkt = TcpPacket {
-            src: self.local,
+            src,
             dst: remote,
             seq,
             ack: 0,
             flags: TCP_SYN,
-            window: 64240,
-            ttl: 64,
-            df: true,
-            options: linux_syn_options(1460, ts, 7),
+            window,
+            ttl: self.stack.ttl,
+            df: self.stack.df,
+            ip_id,
+            options: syn_options_for_stack(self.stack, mss, ts),
             payload: Vec::new(),
             ipv6: remote.is_ipv6(),
         };
-        self.conns.lock().await.insert(
-            remote,
-            Conn {
-                state: State::SynSent,
-                snd_nxt: seq.wrapping_add(1),
-                rcv_nxt: 0,
-                ts_recent: 0,
-                created: std::time::Instant::now(),
-            },
-        );
+        self.conns.lock().await.insert(remote, conn);
         self.send_raw(&encode(&pkt), remote).await
     }
 
@@ -367,22 +765,89 @@ impl FakeTcp {
             return Err("fake-tcp not established".into());
         }
         let ts = now_ts();
+        let default_mss = if remote.is_ipv6() {
+            DEFAULT_MSS_V6
+        } else {
+            DEFAULT_MSS_V4
+        };
+        let eff_mss = conn.peer_mss.unwrap_or(default_mss);
+        let psh = should_set_psh(frame.len(), eff_mss, conn.consecutive_full_segments);
+        if psh {
+            conn.consecutive_full_segments = 0;
+        } else {
+            conn.consecutive_full_segments = conn.consecutive_full_segments.saturating_add(1);
+        }
+        let flags = if psh { TCP_ACK | TCP_PSH } else { TCP_ACK };
+        let ip_id = conn.next_ip_id(false, self.stack);
+        let window = conn.next_window(self.stack, 0);
+        let src = if self.is_raw {
+            resolve_local_source(self.local, remote)
+        } else {
+            self.local
+        };
         let pkt = TcpPacket {
-            src: self.local,
+            src,
             dst: remote,
             seq: conn.snd_nxt,
             ack: conn.rcv_nxt,
-            flags: TCP_ACK | TCP_PSH,
-            window: 64240,
-            ttl: 64,
-            df: true,
-            options: linux_established_options(ts, conn.ts_recent),
+            flags,
+            window,
+            ttl: self.stack.ttl,
+            df: self.stack.df,
+            ip_id,
+            options: established_options_for_stack(self.stack, ts, conn.ts_recent),
             payload: frame.to_vec(),
             ipv6: remote.is_ipv6(),
         };
         conn.snd_nxt = conn.snd_nxt.wrapping_add(frame.len() as u32);
         drop(conns);
         self.send_raw(&encode(&pkt), remote).await
+    }
+
+    /// Initiate a graceful FIN|ACK teardown with `remote`.
+    pub async fn close_conn(&self, remote: SocketAddr) -> Result<(), String> {
+        let pkt = {
+            let mut conns = self.conns.lock().await;
+            let Some(conn) = conns.get_mut(&remote) else {
+                return Ok(());
+            };
+            if conn.state != State::Established {
+                return Ok(());
+            }
+            let ip_id = conn.next_ip_id(false, self.stack);
+            let window = conn.next_window(self.stack, 0);
+            let src = if self.is_raw {
+                resolve_local_source(self.local, remote)
+            } else {
+                self.local
+            };
+            let pkt = TcpPacket {
+                src,
+                dst: remote,
+                seq: conn.snd_nxt,
+                ack: conn.rcv_nxt,
+                flags: TCP_FIN | TCP_ACK,
+                window,
+                ttl: self.stack.ttl,
+                df: self.stack.df,
+                ip_id,
+                options: established_options_for_stack(self.stack, now_ts(), conn.ts_recent),
+                payload: Vec::new(),
+                ipv6: remote.is_ipv6(),
+            };
+            conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+            conn.state = State::FinWait1;
+            pkt
+        };
+        self.send_raw(&encode(&pkt), remote).await
+    }
+
+    /// Gracefully send FIN|ACK to all established peers.
+    pub async fn close_all(&self) {
+        let peers: Vec<SocketAddr> = self.conns.lock().await.keys().copied().collect();
+        for peer in peers {
+            let _ = self.close_conn(peer).await;
+        }
     }
 
     pub async fn recv_frame(&self) -> Result<(SocketAddr, Vec<u8>), String> {
@@ -402,57 +867,135 @@ impl FakeTcp {
                 continue;
             }
             self.expire_half_open().await;
+
+            // RFC 5961 §3.2 strict RST validation
+            if pkt.flags & TCP_RST != 0 {
+                let mut challenge_pkt = None;
+                {
+                    let mut conns = self.conns.lock().await;
+                    if let Some(conn) = conns.get_mut(&pkt.src) {
+                        let wnd = u32::from(conn.current_window) << self.stack.window_scale;
+                        match validate_rst_rfc5961(pkt.seq, conn.rcv_nxt, wnd) {
+                            RstAction::Accept => {
+                                conns.remove(&pkt.src);
+                            }
+                            RstAction::ChallengeAck => {
+                                if conn.allow_challenge_ack() {
+                                    let ip_id = conn.next_ip_id(false, self.stack);
+                                    let window = conn.next_window(self.stack, 0);
+                                    challenge_pkt = Some(TcpPacket {
+                                        src: self.reply_source(pkt.dst),
+                                        dst: pkt.src,
+                                        seq: conn.snd_nxt,
+                                        ack: conn.rcv_nxt,
+                                        flags: TCP_ACK,
+                                        window,
+                                        ttl: self.stack.ttl,
+                                        df: self.stack.df,
+                                        ip_id,
+                                        options: established_options_for_stack(
+                                            self.stack,
+                                            now_ts(),
+                                            conn.ts_recent,
+                                        ),
+                                        payload: Vec::new(),
+                                        ipv6: pkt.ipv6,
+                                    });
+                                }
+                            }
+                            RstAction::Drop => {}
+                        }
+                    }
+                }
+                if let Some(ack) = challenge_pkt {
+                    let _ = self.send_raw(&encode(&ack), pkt.src).await;
+                }
+                continue;
+            }
+
             if pkt.flags & TCP_SYN != 0 && pkt.flags & TCP_ACK == 0 {
                 let ts = now_ts();
                 let seq = rand::random::<u32>() | 1;
                 let reply_src = self.reply_source(pkt.dst);
-                let synack = TcpPacket {
-                    src: reply_src,
-                    dst: pkt.src,
-                    seq,
-                    ack: pkt.seq.wrapping_add(1),
-                    flags: TCP_SYN | TCP_ACK,
-                    window: 64240,
-                    ttl: 64,
-                    df: true,
-                    options: linux_synack_options(1460, ts, extract_ts(&pkt.options), 7),
-                    payload: Vec::new(),
-                    ipv6: pkt.ipv6,
+                let mss = if pkt.ipv6 {
+                    DEFAULT_MSS_V6
+                } else {
+                    DEFAULT_MSS_V4
                 };
-                {
+                let learned_mss = extract_mss(&pkt.options).map(|m| clamp_peer_mss(m, pkt.ipv6));
+                if let Some(m) = learned_mss {
+                    self.record_peer_mss(m);
+                }
+                let synack = {
                     let mut conns = self.conns.lock().await;
                     if conns.len() >= MAX_HALF_OPEN && !conns.contains_key(&pkt.src) {
                         continue;
                     }
-                    conns.insert(
-                        pkt.src,
-                        Conn {
-                            state: State::SynRecv,
-                            snd_nxt: seq.wrapping_add(1),
-                            rcv_nxt: pkt.seq.wrapping_add(1),
-                            ts_recent: extract_ts(&pkt.options),
-                            created: std::time::Instant::now(),
-                        },
+                    let mut conn = Conn::new(
+                        State::SynRecv,
+                        seq.wrapping_add(1),
+                        pkt.seq.wrapping_add(1),
+                        extract_ts(&pkt.options),
+                        self.stack,
                     );
-                }
+                    conn.peer_mss = learned_mss;
+                    let ip_id = conn.next_ip_id(true, self.stack);
+                    let window = conn.current_window;
+                    conns.insert(pkt.src, conn);
+                    TcpPacket {
+                        src: reply_src,
+                        dst: pkt.src,
+                        seq,
+                        ack: pkt.seq.wrapping_add(1),
+                        flags: TCP_SYN | TCP_ACK,
+                        window,
+                        ttl: self.stack.ttl,
+                        df: self.stack.df,
+                        ip_id,
+                        options: synack_options_for_stack(
+                            self.stack,
+                            mss,
+                            ts,
+                            extract_ts(&pkt.options),
+                        ),
+                        payload: Vec::new(),
+                        ipv6: pkt.ipv6,
+                    }
+                };
                 let _ = self.send_raw(&encode(&synack), pkt.src).await;
                 continue;
             }
+
             if pkt.flags & TCP_SYN != 0 && pkt.flags & TCP_ACK != 0 {
+                let learned_mss = extract_mss(&pkt.options).map(|m| clamp_peer_mss(m, pkt.ipv6));
+                if let Some(m) = learned_mss {
+                    self.record_peer_mss(m);
+                }
                 let mut conns = self.conns.lock().await;
                 if let Some(conn) = conns.get_mut(&pkt.src) {
                     conn.state = State::Established;
                     conn.rcv_nxt = pkt.seq.wrapping_add(1);
+                    conn.ts_recent = extract_ts(&pkt.options);
+                    if learned_mss.is_some() {
+                        conn.peer_mss = learned_mss;
+                    }
+                    let ip_id = conn.next_ip_id(false, self.stack);
+                    let window = conn.next_window(self.stack, 0);
                     let ack = TcpPacket {
                         src: self.reply_source(pkt.dst),
                         dst: pkt.src,
                         seq: conn.snd_nxt,
                         ack: conn.rcv_nxt,
                         flags: TCP_ACK,
-                        window: 64240,
-                        ttl: 64,
-                        df: true,
-                        options: linux_established_options(now_ts(), extract_ts(&pkt.options)),
+                        window,
+                        ttl: self.stack.ttl,
+                        df: self.stack.df,
+                        ip_id,
+                        options: established_options_for_stack(
+                            self.stack,
+                            now_ts(),
+                            conn.ts_recent,
+                        ),
                         payload: Vec::new(),
                         ipv6: pkt.ipv6,
                     };
@@ -461,13 +1004,97 @@ impl FakeTcp {
                 }
                 continue;
             }
+
+            // Graceful FIN four-way teardown
+            if pkt.flags & TCP_FIN != 0 {
+                let mut replies: Vec<TcpPacket> = Vec::new();
+                let mut delivered: Option<(SocketAddr, Vec<u8>)> = None;
+                {
+                    let mut conns = self.conns.lock().await;
+                    if let Some(conn) = conns.get_mut(&pkt.src) {
+                        let ts = extract_ts(&pkt.options);
+                        if ts != 0 {
+                            conn.ts_recent = ts;
+                        }
+                        let payload_len = pkt.payload.len() as u32;
+                        conn.rcv_nxt = pkt.seq.wrapping_add(payload_len).wrapping_add(1);
+                        if !pkt.payload.is_empty() {
+                            delivered = Some((pkt.src, pkt.payload.clone()));
+                        }
+                        let ack_ip_id = conn.next_ip_id(false, self.stack);
+                        let ack_wnd = conn.next_window(self.stack, 0);
+                        replies.push(TcpPacket {
+                            src: self.reply_source(pkt.dst),
+                            dst: pkt.src,
+                            seq: conn.snd_nxt,
+                            ack: conn.rcv_nxt,
+                            flags: TCP_ACK,
+                            window: ack_wnd,
+                            ttl: self.stack.ttl,
+                            df: self.stack.df,
+                            ip_id: ack_ip_id,
+                            options: established_options_for_stack(
+                                self.stack,
+                                now_ts(),
+                                conn.ts_recent,
+                            ),
+                            payload: Vec::new(),
+                            ipv6: pkt.ipv6,
+                        });
+                        match conn.state {
+                            State::Established | State::SynRecv => {
+                                let fin_ip_id = conn.next_ip_id(false, self.stack);
+                                let fin_wnd = conn.next_window(self.stack, 0);
+                                replies.push(TcpPacket {
+                                    src: self.reply_source(pkt.dst),
+                                    dst: pkt.src,
+                                    seq: conn.snd_nxt,
+                                    ack: conn.rcv_nxt,
+                                    flags: TCP_FIN | TCP_ACK,
+                                    window: fin_wnd,
+                                    ttl: self.stack.ttl,
+                                    df: self.stack.df,
+                                    ip_id: fin_ip_id,
+                                    options: established_options_for_stack(
+                                        self.stack,
+                                        now_ts(),
+                                        conn.ts_recent,
+                                    ),
+                                    payload: Vec::new(),
+                                    ipv6: pkt.ipv6,
+                                });
+                                conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+                                conn.state = State::LastAck;
+                            }
+                            State::FinWait1 | State::LastAck | State::SynSent => {
+                                conns.remove(&pkt.src);
+                            }
+                        }
+                    }
+                }
+                for r in replies {
+                    let _ = self.send_raw(&encode(&r), pkt.src).await;
+                }
+                if let Some(item) = delivered {
+                    return Ok(item);
+                }
+                continue;
+            }
+
             if pkt.flags & TCP_ACK != 0 {
                 let mut conns = self.conns.lock().await;
                 if let Some(conn) = conns.get_mut(&pkt.src) {
+                    if conn.state == State::LastAck && pkt.ack == conn.snd_nxt {
+                        conns.remove(&pkt.src);
+                        continue;
+                    }
                     if conn.state == State::SynRecv {
                         conn.state = State::Established;
                     }
-                    conn.ts_recent = extract_ts(&pkt.options);
+                    let ts = extract_ts(&pkt.options);
+                    if ts != 0 {
+                        conn.ts_recent = ts;
+                    }
                     if !pkt.payload.is_empty() {
                         conn.rcv_nxt = pkt.seq.wrapping_add(pkt.payload.len() as u32);
                         let payload = pkt.payload.clone();
@@ -491,7 +1118,9 @@ impl FakeTcp {
 
     async fn expire_half_open(&self) {
         let mut conns = self.conns.lock().await;
-        conns.retain(|_, c| c.state == State::Established || c.created.elapsed() < HALF_OPEN_TTL);
+        conns.retain(|_, c| {
+            matches!(c.state, State::Established) || c.created.elapsed() < HALF_OPEN_TTL
+        });
     }
 
     async fn send_raw(&self, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
@@ -535,7 +1164,7 @@ fn now_ts() -> u32 {
         .as_millis() as u32
 }
 
-fn raw_available() -> bool {
+pub fn raw_available() -> bool {
     if std::env::var_os("KAZE_FAKETCP_USERSPACE").is_some() {
         return false;
     }
@@ -563,9 +1192,11 @@ impl RawIo {
         }
     }
 
-    fn open(ipv6: bool) -> Result<Self, String> {
+    fn open(local: SocketAddr, remotes: &[SocketAddr], is_server: bool) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         {
+            let _ = (remotes, is_server);
+            let ipv6 = local.is_ipv6();
             let fd = unsafe {
                 libc::socket(
                     if ipv6 { libc::AF_INET6 } else { libc::AF_INET },
@@ -580,13 +1211,18 @@ impl RawIo {
         }
         #[cfg(windows)]
         {
-            let _ = ipv6;
-            let handle = windivert_open()?;
-            Ok(Self { handle })
+            let filter = build_windivert_filter(local, remotes, is_server);
+            let handle = windivert_open(&filter)?;
+            Ok(Self {
+                handle,
+                local,
+                remotes: remotes.to_vec(),
+                is_server,
+            })
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let _ = ipv6;
+            let _ = (local, remotes, is_server);
             Err("raw fake-tcp is implemented for Linux and Windows".into())
         }
     }
@@ -611,15 +1247,23 @@ impl RawIo {
         #[cfg(windows)]
         {
             let handle = self.handle;
+            let local = self.local;
+            let remotes = self.remotes.clone();
+            let is_server = self.is_server;
             std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 loop {
                     match windivert_recv(handle, &mut buf) {
-                        Ok(n) if n > 0 => {
-                            if let Ok(pkt) = decode(&buf[..n]) {
+                        Ok((n, addr)) if n > 0 => match decode(&buf[..n]) {
+                            Ok(pkt)
+                                if windivert_should_accept(&pkt, local, &remotes, is_server) =>
+                            {
                                 let _ = tx.blocking_send((pkt.src, buf[..n].to_vec()));
                             }
-                        }
+                            _ => {
+                                let _ = windivert_reinject(handle, &buf[..n], &addr);
+                            }
+                        },
                         _ => continue,
                     }
                 }
@@ -761,7 +1405,9 @@ fn windivert_module() -> Result<windows_sys::Win32::Foundation::HMODULE, String>
 }
 
 #[cfg(windows)]
-fn windivert_open() -> Result<isize, String> {
+fn windivert_open(filter: &str) -> Result<isize, String> {
+    let c_filter = std::ffi::CString::new(filter)
+        .map_err(|_| "invalid WinDivert filter string".to_string())?;
     unsafe {
         let module = windivert_module()?;
         type OpenFn = unsafe extern "system" fn(*const i8, i32, i16, u64) -> isize;
@@ -771,9 +1417,9 @@ fn windivert_open() -> Result<isize, String> {
         )
         .ok_or("WinDivertOpen missing")?;
         let open: OpenFn = std::mem::transmute(open);
-        let handle = open(b"tcp\0".as_ptr() as *const i8, 0, 0, 0);
+        let handle = open(c_filter.as_ptr() as *const i8, 0, 0, 0);
         if handle == -1 {
-            Err("WinDivertOpen failed".into())
+            Err(format!("WinDivertOpen failed for filter: {filter}"))
         } else {
             Ok(handle)
         }
@@ -781,7 +1427,26 @@ fn windivert_open() -> Result<isize, String> {
 }
 
 #[cfg(windows)]
-fn windivert_recv(handle: isize, buf: &mut [u8]) -> Result<usize, String> {
+fn windivert_close(handle: isize) -> Result<(), String> {
+    unsafe {
+        let module = windivert_module()?;
+        type CloseFn = unsafe extern "system" fn(isize) -> i32;
+        let close = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            module,
+            b"WinDivertClose\0".as_ptr(),
+        )
+        .ok_or("WinDivertClose missing")?;
+        let close: CloseFn = std::mem::transmute(close);
+        if close(handle) == 0 {
+            Err("WinDivertClose failed".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(windows)]
+fn windivert_recv(handle: isize, buf: &mut [u8]) -> Result<(usize, [u8; 80]), String> {
     unsafe {
         let module = windivert_module()?;
         type RecvFn = unsafe extern "system" fn(isize, *mut u8, u32, *mut u32, *mut u8) -> i32;
@@ -803,14 +1468,13 @@ fn windivert_recv(handle: isize, buf: &mut [u8]) -> Result<usize, String> {
         if ok == 0 {
             Err("WinDivertRecv failed".into())
         } else {
-            Ok(n as usize)
+            Ok((n as usize, addr))
         }
     }
 }
 
 #[cfg(windows)]
-fn windivert_send(handle: isize, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
-    let _ = remote;
+fn windivert_reinject(handle: isize, packet: &[u8], addr: &[u8; 80]) -> Result<(), String> {
     unsafe {
         let module = windivert_module()?;
         type SendFn = unsafe extern "system" fn(isize, *const u8, u32, *mut u32, *const u8) -> i32;
@@ -821,7 +1485,6 @@ fn windivert_send(handle: isize, packet: &[u8], remote: SocketAddr) -> Result<()
         .ok_or("WinDivertSend missing")?;
         let send: SendFn = std::mem::transmute(send);
         let mut written = 0u32;
-        let addr = [0u8; 80];
         let ok = send(
             handle,
             packet.as_ptr(),
@@ -830,11 +1493,18 @@ fn windivert_send(handle: isize, packet: &[u8], remote: SocketAddr) -> Result<()
             addr.as_ptr(),
         );
         if ok == 0 {
-            Err("WinDivertSend failed".into())
+            Err("WinDivertSend reinject failed".into())
         } else {
             Ok(())
         }
     }
+}
+
+#[cfg(windows)]
+fn windivert_send(handle: isize, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
+    let _ = remote;
+    let addr = [0u8; 80];
+    windivert_reinject(handle, packet, &addr)
 }
 
 pub async fn bind_range(bind: &str, remotes: Vec<SocketAddr>) -> Result<Vec<Arc<FakeTcp>>, String> {
@@ -854,6 +1524,7 @@ mod tests {
     fn linux_syn_layout_matches_stack() {
         let opts = linux_syn_options(1460, 0x11111111, 7);
         assert_eq!(option_layout(&opts), vec!["mss", "sok", "ts", "nop", "ws"]);
+        assert_eq!(opts.len() % 4, 0);
         let pkt = TcpPacket {
             src: "192.0.2.1:40000".parse().unwrap(),
             dst: "192.0.2.2:9000".parse().unwrap(),
@@ -863,6 +1534,7 @@ mod tests {
             window: 64240,
             ttl: 64,
             df: true,
+            ip_id: 0x4242,
             options: opts,
             payload: Vec::new(),
             ipv6: false,
@@ -870,9 +1542,11 @@ mod tests {
         let raw = encode(&pkt);
         assert_eq!(raw[8], 64);
         assert_eq!(raw[6] & 0x40, 0x40);
+        assert_eq!(u16::from_be_bytes([raw[4], raw[5]]), 0x4242);
         let decoded = decode(&raw).unwrap();
         assert_eq!(decoded.window, 64240);
         assert_eq!(decoded.seq, 100);
+        assert_eq!(decoded.ip_id, 0x4242);
         assert_eq!(
             option_layout(&decoded.options),
             vec!["mss", "sok", "ts", "nop", "ws"]
@@ -886,6 +1560,7 @@ mod tests {
             window: 64240,
             ttl: 64,
             df: true,
+            ip_id: 0,
             options: linux_syn_options(1440, 1, 7),
             payload: Vec::new(),
             ipv6: true,
@@ -893,6 +1568,178 @@ mod tests {
         let raw6 = encode(&v6);
         assert_eq!(raw6[0] >> 4, 6);
         assert_eq!(decode(&raw6).unwrap().seq, 7);
+    }
+
+    #[test]
+    fn os_stack_option_layouts_ttl_wscale_and_alignment() {
+        let win = TcpStackProfile::windows();
+        assert_eq!(win.ttl, 128);
+        assert_eq!(win.window_scale, 8);
+        assert!(!win.timestamps);
+        let win_syn = syn_options_for_stack(win, 1460, 0x12345678);
+        assert_eq!(win_syn.len() % 4, 0);
+        assert_eq!(
+            option_layout(&win_syn),
+            vec!["mss", "nop", "ws", "nop", "nop", "sok"]
+        );
+        assert!(established_options_for_stack(win, 1, 2).is_empty());
+
+        let mac = TcpStackProfile::macos();
+        assert_eq!(mac.ttl, 64);
+        assert_eq!(mac.window_scale, 6);
+        assert!(mac.timestamps);
+        let mac_syn = syn_options_for_stack(mac, 1460, 0x12345678);
+        assert_eq!(mac_syn.len() % 4, 0);
+        assert_eq!(
+            option_layout(&mac_syn),
+            vec!["mss", "nop", "ws", "nop", "nop", "ts", "sok"]
+        );
+        assert_eq!(established_options_for_stack(mac, 1, 2).len(), 12);
+
+        let lin = TcpStackProfile::linux();
+        assert_eq!(lin.ttl, 64);
+        assert_eq!(lin.window_scale, 7);
+        assert!(lin.timestamps);
+        assert!(lin.synack_zero_ip_id);
+        let lin_syn = syn_options_for_stack(lin, 1460, 0x12345678);
+        assert_eq!(lin_syn.len() % 4, 0);
+        assert_eq!(
+            option_layout(&lin_syn),
+            vec!["mss", "sok", "ts", "nop", "ws"]
+        );
+    }
+
+    #[test]
+    fn ip_id_is_random_and_linux_synack_uses_zero() {
+        let lin = TcpStackProfile::linux();
+        let mut conn = Conn::new(State::SynRecv, 10, 20, 0, lin);
+        assert_eq!(conn.next_ip_id(true, lin), 0);
+        let id1 = conn.next_ip_id(false, lin);
+        let id2 = conn.next_ip_id(false, lin);
+        assert_ne!(id1, 0);
+        assert_eq!(id2, if id1 == u16::MAX { 1 } else { id1 + 1 });
+
+        let win = TcpStackProfile::windows();
+        let mut win_conn = Conn::new(State::SynRecv, 10, 20, 0, win);
+        assert_ne!(win_conn.next_ip_id(true, win), 0);
+    }
+
+    #[test]
+    fn dynamic_window_and_smart_psh_behavior() {
+        let win = TcpStackProfile::windows();
+        let mut conn = Conn::new(State::Established, 1, 1, 0, win);
+        let mut seen = std::collections::HashSet::new();
+        for backlog in [0, 4, 16, 0, 2] {
+            let w = conn.next_window(win, backlog);
+            assert!((4096..=65535).contains(&w));
+            seen.insert(w);
+        }
+        assert!(
+            seen.len() > 1,
+            "window should vary smoothly rather than staying fixed"
+        );
+
+        assert!(!should_set_psh(0, 1460, 0));
+        assert!(should_set_psh(128, 1460, 0));
+        assert!(!should_set_psh(1460, 1460, 0));
+        assert!(!should_set_psh(1460, 1460, 1));
+        assert!(!should_set_psh(1460, 1460, 2));
+        assert!(should_set_psh(1460, 1460, 3));
+    }
+
+    #[test]
+    fn ephemeral_port_allocation_returns_nonzero_port() {
+        let (addr, _guard) = allocate_ephemeral_port("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_ne!(addr.port(), 0);
+        assert_eq!(addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+
+    #[test]
+    fn windivert_filter_and_accept_narrow_scope_for_reinject() {
+        let server_local: SocketAddr = "0.0.0.0:443".parse().unwrap();
+        let srv_filter = build_windivert_filter(server_local, &[], true);
+        assert_eq!(srv_filter, "inbound and tcp and ip and tcp.DstPort == 443");
+
+        let client_local: SocketAddr = "0.0.0.0:41234".parse().unwrap();
+        let remote: SocketAddr = "198.51.100.10:443".parse().unwrap();
+        let cli_filter = build_windivert_filter(client_local, &[remote], false);
+        assert_eq!(
+            cli_filter,
+            "inbound and tcp and ip and tcp.DstPort == 41234 and ((ip.SrcAddr == 198.51.100.10 and tcp.SrcPort == 443))"
+        );
+
+        let matching = TcpPacket {
+            src: remote,
+            dst: "192.0.2.5:41234".parse().unwrap(),
+            seq: 1,
+            ack: 1,
+            flags: TCP_ACK,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 1,
+            options: Vec::new(),
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        assert!(windivert_should_accept(
+            &matching,
+            client_local,
+            &[remote],
+            false
+        ));
+
+        let unrelated = TcpPacket {
+            src: "203.0.113.9:80".parse().unwrap(),
+            dst: "192.0.2.5:55555".parse().unwrap(),
+            ..matching.clone()
+        };
+        assert!(!windivert_should_accept(
+            &unrelated,
+            client_local,
+            &[remote],
+            false
+        ));
+        assert!(!windivert_should_accept(
+            &unrelated,
+            server_local,
+            &[],
+            true
+        ));
+    }
+
+    #[test]
+    fn rfc5961_rst_validation_exact_in_window_and_out_of_window() {
+        assert_eq!(validate_rst_rfc5961(1000, 1000, 65536), RstAction::Accept);
+        assert_eq!(
+            validate_rst_rfc5961(1050, 1000, 65536),
+            RstAction::ChallengeAck
+        );
+        assert_eq!(validate_rst_rfc5961(999, 1000, 65536), RstAction::Drop);
+        assert_eq!(
+            validate_rst_rfc5961(1000 + 65536, 1000, 65536),
+            RstAction::Drop
+        );
+        // Wrap-around check
+        assert_eq!(
+            validate_rst_rfc5961(10, u32::MAX - 5, 100),
+            RstAction::ChallengeAck
+        );
+        assert_eq!(
+            validate_rst_rfc5961(200, u32::MAX - 5, 100),
+            RstAction::Drop
+        );
+    }
+
+    #[test]
+    fn extract_and_clamp_peer_mss() {
+        let opts = windows_syn_options(1360, 8);
+        assert_eq!(extract_mss(&opts), Some(1360));
+        assert_eq!(clamp_peer_mss(1360, false), 1360);
+        assert_eq!(clamp_peer_mss(9000, false), 1460);
+        assert_eq!(clamp_peer_mss(9000, true), 1440);
+        assert_eq!(clamp_peer_mss(200, false), 536);
+        assert_eq!(extract_mss(&[1, 1, 4, 2]), None);
     }
 
     #[test]
@@ -908,6 +1755,7 @@ mod tests {
             window: 64240,
             ttl: 64,
             df: true,
+            ip_id: 0,
             options: linux_syn_options(1440, 1, 7),
             payload: Vec::new(),
             ipv6: true,
@@ -920,8 +1768,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_windivert_recv_loop_is_wired() {
-        // The Windows receive path is compiled into RawIo::spawn_recv and calls
-        // WinDivertRecv. Without the driver this only checks the helper exists.
         let _ = windivert_available();
     }
 
@@ -936,11 +1782,12 @@ mod tests {
             window: 64240,
             ttl: 64,
             df: true,
+            ip_id: 1,
             options: linux_syn_options(1460, 1, 7),
             payload: Vec::new(),
             ipv6: false,
         });
-        raw[20 + 12] = 0x40; // data offset 4, below the 20-byte minimum
+        raw[20 + 12] = 0x40;
         assert!(decode(&raw).is_err());
         assert_eq!(extract_ts(&[8, 0, 1, 2]), 0);
         assert_eq!(extract_ts(&[2, 1]), 0);
@@ -958,41 +1805,40 @@ mod tests {
         let other = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
             .await
             .unwrap();
-        let b = std::sync::Arc::new(b);
-        let other = std::sync::Arc::new(other);
-        let b_loop = b.clone();
-        let other_loop = other.clone();
-        tokio::spawn(async move {
-            let _ = b_loop.recv_frame().await;
-        });
-        tokio::spawn(async move {
-            let _ = other_loop.recv_frame().await;
+        let local_b = b.local;
+        let local_other = other.local;
+        let server = tokio::spawn(async move {
+            let (_, payload) = b.recv_frame().await.unwrap();
+            payload
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        a.connect(b.local).await.unwrap();
         let stray = TcpPacket {
             src: a.local,
-            dst: other.local,
-            seq: 9,
+            dst: local_other,
+            seq: 1,
             ack: 0,
             flags: TCP_SYN,
             window: 64240,
             ttl: 64,
             df: true,
+            ip_id: 1,
             options: linux_syn_options(1460, 1, 7),
             payload: Vec::new(),
             ipv6: false,
         };
-        // Deliver a SYN aimed at another listener's port onto b's socket.
-        b.send_raw(&encode(&stray), b.local).await.unwrap();
-        a.wait_established(b.local).await.unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        assert!(b.conns.lock().await.contains_key(&a.local));
-        assert!(other.conns.lock().await.is_empty());
+        a.send_raw(&encode(&stray), local_b).await.unwrap();
+        a.connect(local_b).await.unwrap();
+        a.wait_established(local_b).await.unwrap();
+        a.send_frame(local_b, b"only-matching-port").await.unwrap();
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, b"only-matching-port");
     }
 
     #[tokio::test]
-    async fn wildcard_bind_completes_handshake() {
+    async fn wildcard_server_replies_with_concrete_ip() {
         std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
         let server = FakeTcp::bind("0.0.0.0:0".parse().unwrap(), vec![])
             .await
@@ -1000,19 +1846,16 @@ mod tests {
         let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
             .await
             .unwrap();
-        let remote = SocketAddr::new("127.0.0.1".parse().unwrap(), server.local.port());
-        let waiter = {
-            let server = std::sync::Arc::new(server);
-            let s2 = server.clone();
-            tokio::spawn(async move { s2.recv_frame().await })
-        };
+        let target: SocketAddr = format!("127.0.0.1:{}", server.local.port())
+            .parse()
+            .unwrap();
+        let task = tokio::spawn(async move { server.recv_frame().await.unwrap() });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        client.connect(remote).await.unwrap();
-        client.wait_established(remote).await.unwrap();
-        client.send_frame(remote, b"wildcard").await.unwrap();
-        let (_, payload) = tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+        client.connect(target).await.unwrap();
+        client.wait_established(target).await.unwrap();
+        client.send_frame(target, b"wildcard").await.unwrap();
+        let (_, payload) = tokio::time::timeout(std::time::Duration::from_secs(2), task)
             .await
-            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(payload, b"wildcard");
@@ -1047,27 +1890,104 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn userspace_handshake_and_payload() {
+    async fn userspace_handshake_learns_peer_mss_and_handles_rst_and_fin() {
         std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
-        let a = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+        let a = Arc::new(
+            FakeTcp::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::windows(),
+                false,
+            )
             .await
-            .unwrap();
-        let b = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .unwrap(),
+        );
+        let b = Arc::new(
+            FakeTcp::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::linux(),
+                true,
+            )
             .await
-            .unwrap();
+            .unwrap(),
+        );
         let local_b = b.local;
-        let server = tokio::spawn(async move {
-            let (_, payload) = b.recv_frame().await.unwrap();
-            payload
-        });
+        let b_task = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                let (_, payload) = b.recv_frame().await.unwrap();
+                payload
+            })
+        };
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         a.connect(local_b).await.unwrap();
         a.wait_established(local_b).await.unwrap();
+        assert_eq!(a.learned_peer_mss(), Some(1460));
         a.send_frame(local_b, b"hello-faketcp").await.unwrap();
-        let got = tokio::time::timeout(std::time::Duration::from_secs(2), server)
+        let got = tokio::time::timeout(std::time::Duration::from_secs(2), b_task)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(got, b"hello-faketcp");
+        assert_eq!(b.learned_peer_mss(), Some(1460));
+
+        // Send an out-of-window RST and an in-window-but-inexact RST: connection must survive.
+        let b_rcv_nxt = b.conns.lock().await.get(&a.local).unwrap().rcv_nxt;
+        let oow_rst = TcpPacket {
+            src: a.local,
+            dst: local_b,
+            seq: b_rcv_nxt.wrapping_sub(50),
+            ack: 0,
+            flags: TCP_RST,
+            window: 0,
+            ttl: 128,
+            df: true,
+            ip_id: 99,
+            options: Vec::new(),
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        a.send_raw(&encode(&oow_rst), local_b).await.unwrap();
+        let in_wnd_rst = TcpPacket {
+            seq: b_rcv_nxt.wrapping_add(10),
+            ..oow_rst.clone()
+        };
+        a.send_raw(&encode(&in_wnd_rst), local_b).await.unwrap();
+
+        let b_task2 = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                let (_, payload) = b.recv_frame().await.unwrap();
+                payload
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        a.send_frame(local_b, b"still-alive").await.unwrap();
+        let got2 = tokio::time::timeout(std::time::Duration::from_secs(2), b_task2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got2, b"still-alive");
+
+        // Graceful FIN four-way teardown removes the server-side conn once complete.
+        let b_fin_pump = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), b.recv_frame())
+                    .await;
+            })
+        };
+        let a_fin_pump = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(300), a.recv_frame())
+                    .await;
+            })
+        };
+        a.close_conn(local_b).await.unwrap();
+        let _ = tokio::join!(b_fin_pump, a_fin_pump);
+        assert!(a.conns.lock().await.is_empty());
+        assert!(b.conns.lock().await.is_empty());
     }
 }
