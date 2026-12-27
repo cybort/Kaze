@@ -501,6 +501,7 @@ struct Conn {
     created: std::time::Instant,
     closing_since: Option<std::time::Instant>,
     pending_fin_seq: Option<u32>,
+    local: SocketAddr,
 }
 
 impl Conn {
@@ -510,6 +511,7 @@ impl Conn {
         rcv_nxt: u32,
         ts_recent: u32,
         stack: TcpStackProfile,
+        local: SocketAddr,
     ) -> Self {
         let now = std::time::Instant::now();
         Self {
@@ -526,6 +528,7 @@ impl Conn {
             created: now,
             closing_since: None,
             pending_fin_seq: None,
+            local,
         }
     }
 
@@ -643,6 +646,12 @@ impl Drop for RawIo {
     }
 }
 
+impl Drop for FakeTcp {
+    fn drop(&mut self) {
+        self.inbox.get_mut().close();
+    }
+}
+
 impl FakeTcp {
     pub async fn bind(local: SocketAddr, remotes: Vec<SocketAddr>) -> Result<Self, String> {
         Self::bind_with_options(local, remotes, TcpStackProfile::linux(), false).await
@@ -751,14 +760,10 @@ impl FakeTcp {
         } else {
             DEFAULT_MSS_V4
         };
-        let mut conn = Conn::new(State::SynSent, seq.wrapping_add(1), 0, 0, self.stack);
+        let src = resolve_local_source(self.local, remote);
+        let mut conn = Conn::new(State::SynSent, seq.wrapping_add(1), 0, 0, self.stack, src);
         let ip_id = conn.next_ip_id(false, self.stack);
         let window = conn.current_window;
-        let src = if self.is_raw {
-            resolve_local_source(self.local, remote)
-        } else {
-            self.local
-        };
         let pkt = TcpPacket {
             src,
             dst: remote,
@@ -819,11 +824,10 @@ impl FakeTcp {
         let flags = if psh { TCP_ACK | TCP_PSH } else { TCP_ACK };
         let ip_id = conn.next_ip_id(false, self.stack);
         let window = conn.next_window(self.stack, 0);
-        let src = if self.is_raw {
-            resolve_local_source(self.local, remote)
-        } else {
-            self.local
-        };
+        let src = conn.local;
+        if conn.pending_fin_seq.is_some() {
+            conn.pending_fin_seq = None;
+        }
         let pkt = TcpPacket {
             src,
             dst: remote,
@@ -856,11 +860,7 @@ impl FakeTcp {
             let fin_seq = conn.pending_fin_seq.unwrap_or(conn.snd_nxt);
             let ip_id = conn.next_ip_id(false, self.stack);
             let window = conn.next_window(self.stack, 0);
-            let src = if self.is_raw {
-                resolve_local_source(self.local, remote)
-            } else {
-                self.local
-            };
+            let src = conn.local;
             let pkt = TcpPacket {
                 src,
                 dst: remote,
@@ -885,7 +885,11 @@ impl FakeTcp {
                         conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
                     }
                     conn.pending_fin_seq = None;
-                    conn.enter_closing(State::FinWait1);
+                    if conn.state == State::Established {
+                        conn.enter_closing(State::FinWait1);
+                    } else if conn.state != State::LastAck {
+                        conn.enter_closing(State::FinWait1);
+                    }
                 }
                 Ok(())
             }
@@ -931,6 +935,13 @@ impl FakeTcp {
                 {
                     let mut conns = self.conns.lock().await;
                     if let Some(conn) = conns.get_mut(&pkt.src) {
+                        if conn.state == State::SynSent {
+                            let accept_rst = pkt.flags & TCP_ACK != 0 && pkt.ack == conn.snd_nxt;
+                            if accept_rst {
+                                conns.remove(&pkt.src);
+                            }
+                            continue;
+                        }
                         let wnd = u32::from(conn.current_window) << self.stack.window_scale;
                         match validate_rst_rfc5961(pkt.seq, conn.rcv_nxt, wnd) {
                             RstAction::Accept => {
@@ -941,7 +952,7 @@ impl FakeTcp {
                                     let ip_id = conn.next_ip_id(false, self.stack);
                                     let window = conn.next_window(self.stack, 0);
                                     challenge_pkt = Some(TcpPacket {
-                                        src: self.reply_source(pkt.dst),
+                                        src: conn.local,
                                         dst: pkt.src,
                                         seq: conn.snd_nxt,
                                         ack: conn.rcv_nxt,
@@ -994,6 +1005,7 @@ impl FakeTcp {
                         pkt.seq.wrapping_add(1),
                         extract_ts(&pkt.options),
                         self.stack,
+                        reply_src,
                     );
                     conn.peer_mss = learned_mss;
                     let ip_id = conn.next_ip_id(true, self.stack);
@@ -1039,7 +1051,7 @@ impl FakeTcp {
                     let ip_id = conn.next_ip_id(false, self.stack);
                     let window = conn.next_window(self.stack, 0);
                     let ack = TcpPacket {
-                        src: self.reply_source(pkt.dst),
+                        src: conn.local,
                         dst: pkt.src,
                         seq: conn.snd_nxt,
                         ack: conn.rcv_nxt,
@@ -1066,9 +1078,13 @@ impl FakeTcp {
             if pkt.flags & TCP_FIN != 0 {
                 let mut replies: Vec<TcpPacket> = Vec::new();
                 let mut delivered: Option<(SocketAddr, Vec<u8>)> = None;
+                let mut pending_passive_fin: Option<(SocketAddr, TcpPacket, u32)> = None;
                 {
                     let mut conns = self.conns.lock().await;
                     if let Some(conn) = conns.get_mut(&pkt.src) {
+                        if conn.state == State::SynSent {
+                            continue;
+                        }
                         let wnd = u32::from(conn.current_window) << self.stack.window_scale;
                         match classify_fin_seq(pkt.seq, conn.rcv_nxt, wnd) {
                             FinSeqAction::Drop => {}
@@ -1076,7 +1092,7 @@ impl FakeTcp {
                                 let ack_ip_id = conn.next_ip_id(false, self.stack);
                                 let ack_wnd = conn.next_window(self.stack, 0);
                                 replies.push(TcpPacket {
-                                    src: self.reply_source(pkt.dst),
+                                    src: conn.local,
                                     dst: pkt.src,
                                     seq: conn.snd_nxt,
                                     ack: conn.rcv_nxt,
@@ -1107,7 +1123,7 @@ impl FakeTcp {
                                 let ack_ip_id = conn.next_ip_id(false, self.stack);
                                 let ack_wnd = conn.next_window(self.stack, 0);
                                 replies.push(TcpPacket {
-                                    src: self.reply_source(pkt.dst),
+                                    src: conn.local,
                                     dst: pkt.src,
                                     seq: conn.snd_nxt,
                                     ack: conn.rcv_nxt,
@@ -1126,30 +1142,34 @@ impl FakeTcp {
                                 });
                                 match conn.state {
                                     State::Established | State::SynRecv => {
+                                        let fin_seq = conn.pending_fin_seq.unwrap_or(conn.snd_nxt);
                                         let fin_ip_id = conn.next_ip_id(false, self.stack);
                                         let fin_wnd = conn.next_window(self.stack, 0);
-                                        replies.push(TcpPacket {
-                                            src: self.reply_source(pkt.dst),
-                                            dst: pkt.src,
-                                            seq: conn.snd_nxt,
-                                            ack: conn.rcv_nxt,
-                                            flags: TCP_FIN | TCP_ACK,
-                                            window: fin_wnd,
-                                            ttl: self.stack.ttl,
-                                            df: self.stack.df,
-                                            ip_id: fin_ip_id,
-                                            options: established_options_for_stack(
-                                                self.stack,
-                                                now_ts(),
-                                                conn.ts_recent,
-                                            ),
-                                            payload: Vec::new(),
-                                            ipv6: pkt.ipv6,
-                                        });
-                                        conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
-                                        conn.enter_closing(State::LastAck);
+                                        pending_passive_fin = Some((
+                                            pkt.src,
+                                            TcpPacket {
+                                                src: conn.local,
+                                                dst: pkt.src,
+                                                seq: fin_seq,
+                                                ack: conn.rcv_nxt,
+                                                flags: TCP_FIN | TCP_ACK,
+                                                window: fin_wnd,
+                                                ttl: self.stack.ttl,
+                                                df: self.stack.df,
+                                                ip_id: fin_ip_id,
+                                                options: established_options_for_stack(
+                                                    self.stack,
+                                                    now_ts(),
+                                                    conn.ts_recent,
+                                                ),
+                                                payload: Vec::new(),
+                                                ipv6: pkt.ipv6,
+                                            },
+                                            fin_seq,
+                                        ));
                                     }
                                     State::FinWait1 | State::LastAck | State::SynSent => {
+                                        conn.pending_fin_seq = None;
                                         conns.remove(&pkt.src);
                                     }
                                 }
@@ -1159,6 +1179,27 @@ impl FakeTcp {
                 }
                 for r in replies {
                     let _ = self.send_raw(&encode(&r), pkt.src).await;
+                }
+                if let Some((peer, fin_pkt, fin_seq)) = pending_passive_fin {
+                    match self.send_raw(&encode(&fin_pkt), peer).await {
+                        Ok(()) => {
+                            let mut conns = self.conns.lock().await;
+                            if let Some(conn) = conns.get_mut(&peer) {
+                                if conn.snd_nxt == fin_seq {
+                                    conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+                                }
+                                conn.pending_fin_seq = None;
+                                conn.enter_closing(State::LastAck);
+                            }
+                        }
+                        Err(_) => {
+                            let mut conns = self.conns.lock().await;
+                            if let Some(conn) = conns.get_mut(&peer) {
+                                conn.pending_fin_seq = Some(fin_seq);
+                                conn.enter_closing(State::LastAck);
+                            }
+                        }
+                    }
                 }
                 if let Some(item) = delivered {
                     return Ok(item);
@@ -1181,7 +1222,9 @@ impl FakeTcp {
                         conn.ts_recent = ts;
                     }
                     if !pkt.payload.is_empty() {
-                        conn.rcv_nxt = pkt.seq.wrapping_add(pkt.payload.len() as u32);
+                        if pkt.seq == conn.rcv_nxt {
+                            conn.rcv_nxt = pkt.seq.wrapping_add(pkt.payload.len() as u32);
+                        }
                         let payload = pkt.payload.clone();
                         let src = pkt.src;
                         drop(conns);
@@ -1807,7 +1850,8 @@ mod tests {
     #[test]
     fn ip_id_is_random_and_linux_synack_uses_zero() {
         let lin = TcpStackProfile::linux();
-        let mut conn = Conn::new(State::SynRecv, 10, 20, 0, lin);
+        let local: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let mut conn = Conn::new(State::SynRecv, 10, 20, 0, lin, local);
         assert_eq!(conn.next_ip_id(true, lin), 0);
         let id1 = conn.next_ip_id(false, lin);
         let id2 = conn.next_ip_id(false, lin);
@@ -1815,14 +1859,21 @@ mod tests {
         assert_eq!(id2, if id1 == u16::MAX { 1 } else { id1 + 1 });
 
         let win = TcpStackProfile::windows();
-        let mut win_conn = Conn::new(State::SynRecv, 10, 20, 0, win);
+        let mut win_conn = Conn::new(State::SynRecv, 10, 20, 0, win, local);
         assert_ne!(win_conn.next_ip_id(true, win), 0);
     }
 
     #[test]
     fn dynamic_window_and_smart_psh_behavior() {
         let win = TcpStackProfile::windows();
-        let mut conn = Conn::new(State::Established, 1, 1, 0, win);
+        let mut conn = Conn::new(
+            State::Established,
+            1,
+            1,
+            0,
+            win,
+            "127.0.0.1:9000".parse().unwrap(),
+        );
         let mut seen = std::collections::HashSet::new();
         for backlog in [0, 4, 16, 0, 2] {
             let w = conn.next_window(win, backlog);
@@ -2493,5 +2544,321 @@ mod tests {
         {
             0
         }
+    }
+
+    #[tokio::test]
+    async fn wildcard_userspace_server_delivers_bidirectional_frames_and_fin() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = Arc::new(
+            FakeTcp::bind_with_options(
+                "0.0.0.0:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::linux(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let client = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let target: SocketAddr = format!("127.0.0.1:{}", server.local.port())
+            .parse()
+            .unwrap();
+        let server_rx = {
+            let server = server.clone();
+            tokio::spawn(async move { server.recv_frame().await.unwrap() })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        client.connect(target).await.unwrap();
+        client.wait_established(target).await.unwrap();
+        client.send_frame(target, b"c2s").await.unwrap();
+        let (peer, payload) = tokio::time::timeout(std::time::Duration::from_secs(2), server_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, b"c2s");
+
+        let client_rx = {
+            let client = client.clone();
+            tokio::spawn(async move { client.recv_frame().await.unwrap() })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        server.send_frame(peer, b"s2c").await.unwrap();
+        let (_, payload) = tokio::time::timeout(std::time::Duration::from_secs(2), client_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(payload, b"s2c");
+
+        let server_fin = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+                    loop {
+                        let _ = server.recv_frame().await;
+                    }
+                })
+                .await;
+            })
+        };
+        let client_fin = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+                    loop {
+                        let _ = client.recv_frame().await;
+                    }
+                })
+                .await;
+            })
+        };
+        client.close_conn(target).await.unwrap();
+        let _ = tokio::join!(server_fin, client_fin);
+        assert!(client.conns.lock().await.is_empty());
+        assert!(server.conns.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn synsent_ignores_fin_and_accepts_rst_only_with_matching_ack() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let remote: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        client.connect(remote).await.unwrap();
+        let snd_nxt = client.conns.lock().await.get(&remote).unwrap().snd_nxt;
+        let fin = TcpPacket {
+            src: remote,
+            dst: client.local,
+            seq: 1,
+            ack: snd_nxt,
+            flags: TCP_FIN | TCP_ACK,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 1,
+            options: Vec::new(),
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        client.send_raw(&encode(&fin), client.local).await.unwrap();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(80), client.recv_frame()).await;
+        assert_eq!(
+            client.conns.lock().await.get(&remote).unwrap().state,
+            State::SynSent
+        );
+
+        let rst_no_ack = TcpPacket {
+            flags: TCP_RST,
+            ack: 0,
+            ..fin.clone()
+        };
+        client
+            .send_raw(&encode(&rst_no_ack), client.local)
+            .await
+            .unwrap();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(80), client.recv_frame()).await;
+        assert!(client.conns.lock().await.contains_key(&remote));
+
+        let rst_ack = TcpPacket {
+            flags: TCP_RST | TCP_ACK,
+            ack: snd_nxt,
+            ..fin
+        };
+        client
+            .send_raw(&encode(&rst_ack), client.local)
+            .await
+            .unwrap();
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(80), client.recv_frame()).await;
+        assert!(!client.conns.lock().await.contains_key(&remote));
+    }
+
+    #[tokio::test]
+    async fn failed_passive_fin_reply_stays_retryable() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let a = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let b = Arc::new(
+            FakeTcp::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::linux(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let local_b = b.local;
+        let pump_b = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                loop {
+                    if b.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.connect(local_b).await.unwrap();
+        a.wait_established(local_b).await.unwrap();
+        let snd_nxt = b.conns.lock().await.get(&a.local).unwrap().snd_nxt;
+        b.fail_sends.store(true, Ordering::SeqCst);
+        let pump_a = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(200), a.recv_frame())
+                    .await;
+            })
+        };
+        a.close_conn(local_b).await.unwrap();
+        let _ = pump_a.await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        {
+            let conns = b.conns.lock().await;
+            let conn = conns.get(&a.local).expect("passive close should keep conn");
+            assert_eq!(conn.pending_fin_seq, Some(snd_nxt));
+            assert_eq!(conn.snd_nxt, snd_nxt);
+            assert_eq!(conn.state, State::LastAck);
+        }
+        b.fail_sends.store(false, Ordering::SeqCst);
+        b.close_conn(a.local).await.unwrap();
+        {
+            let conns = b.conns.lock().await;
+            if let Some(conn) = conns.get(&a.local) {
+                assert_eq!(conn.snd_nxt, snd_nxt.wrapping_add(1));
+                assert!(conn.pending_fin_seq.is_none());
+            }
+        }
+        pump_b.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_fin_seq_clears_after_intervening_send_or_peer_fin() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let a = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let b = FakeTcp::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            TcpStackProfile::linux(),
+            true,
+        )
+        .await
+        .unwrap();
+        let local_b = b.local;
+        let pump = tokio::spawn(async move {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let _ = b.recv_frame().await;
+                }
+            })
+            .await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.connect(local_b).await.unwrap();
+        a.wait_established(local_b).await.unwrap();
+        a.fail_sends.store(true, Ordering::SeqCst);
+        assert!(a.close_conn(local_b).await.is_err());
+        assert!(a
+            .conns
+            .lock()
+            .await
+            .get(&local_b)
+            .unwrap()
+            .pending_fin_seq
+            .is_some());
+        a.fail_sends.store(false, Ordering::SeqCst);
+        a.send_frame(local_b, b"after-pending").await.unwrap();
+        assert!(a
+            .conns
+            .lock()
+            .await
+            .get(&local_b)
+            .unwrap()
+            .pending_fin_seq
+            .is_none());
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn out_of_window_payload_does_not_rewind_rcv_nxt() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let a = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let b = Arc::new(
+            FakeTcp::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::linux(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let local_b = b.local;
+        let pump = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                loop {
+                    if b.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.connect(local_b).await.unwrap();
+        a.wait_established(local_b).await.unwrap();
+        let rcv_nxt = b.conns.lock().await.get(&a.local).unwrap().rcv_nxt;
+        let stale = TcpPacket {
+            src: a.local,
+            dst: local_b,
+            seq: 1,
+            ack: 0,
+            flags: TCP_ACK,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 4,
+            options: Vec::new(),
+            payload: b"x".to_vec(),
+            ipv6: false,
+        };
+        a.send_raw(&encode(&stale), local_b).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(b.conns.lock().await.get(&a.local).unwrap().rcv_nxt, rcv_nxt);
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn closing_inbox_unblocks_full_channel_sender() {
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(("127.0.0.1:1".parse::<SocketAddr>().unwrap(), vec![1]))
+            .await
+            .unwrap();
+        let blocked = tokio::task::spawn_blocking(move || {
+            tx.blocking_send(("127.0.0.1:2".parse().unwrap(), vec![2]))
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        rx.close();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
     }
 }

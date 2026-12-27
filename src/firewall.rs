@@ -700,7 +700,16 @@ fn install_platform(spec: &FirewallSpec) -> Result<ActiveBackend, String> {
         return Err("pf is disabled; refusing to report auto-firewall active".into());
     }
     run_command_with_stdin("pfctl", &["-a", &spec.tag, "-f", "-"], &script)?;
-    let rules = run_command_output("pfctl", &["-sr"])?;
+    let rules = match run_command_output("pfctl", &["-sr"]) {
+        Ok(rules) => rules,
+        Err(err) => {
+            let _ = run_command(&build_pf_cleanup_command(&spec.tag));
+            return Err(format!(
+                "pfctl -sr failed after loading anchor {}: {err}",
+                spec.tag
+            ));
+        }
+    };
     if !pf_ruleset_evaluates_anchor(&rules, &spec.tag) {
         let _ = run_command(&build_pf_cleanup_command(&spec.tag));
         return Err(format!(
@@ -883,6 +892,13 @@ mod tests {
             "kaze_pf"
         ));
         assert!(!pf_ruleset_evaluates_anchor("block drop all\n", "kaze_pf"));
+    }
+
+    #[test]
+    fn pf_cleanup_command_flushes_named_anchor() {
+        let clean = build_pf_cleanup_command("kaze_rollback");
+        assert_eq!(clean.program, "pfctl");
+        assert_eq!(clean.args, vec!["-a", "kaze_rollback", "-F", "all"]);
     }
 
     #[test]

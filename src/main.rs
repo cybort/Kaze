@@ -1090,13 +1090,13 @@ async fn run_server(
                     }
                     if let Some(st)=sessions.get_mut(&sid){
                         if !st.session.carriers.contains_key(&fake_id){st.session.attach_carrier(fake_id.clone(),"faketcp".into());}
-                        if let Some(ft) = server_fakes.get(&fake_id) {
-                            if let Some(mss) = session_mss_for_peer(ft.peer_mss(peer).await) {
-                                st.session.observe_peer_mss(mss);
-                            }
-                        }
                         st.path_addrs.insert(fake_id.clone(), (0, peer));
                         if st.session.on_packet(pkt,&fake_id,now){
+                            if let Some(ft) = server_fakes.get(&fake_id) {
+                                if let Some(mss) = session_mss_for_peer(ft.peer_mss(peer).await) {
+                                    st.session.observe_peer_mss(mss);
+                                }
+                            }
                             flush_server_session(st,&udp,&server_fakes,&mut text_obfs,tun.as_deref(),target.as_deref(),allow_dial,stream_enabled,now).await;
                         }
                     }
@@ -1701,26 +1701,46 @@ async fn run_client(
         let mut last_err = "TLS connect failed".to_string();
         let mut connected = None;
         for remote in remotes {
-            match TcpStream::connect(remote).await {
-                Ok(tcp) => {
-                    let _ = tcp.set_nodelay(true);
-                    match tls13::client_handshake_with_profile(
-                        tcp,
-                        &cfg.psk,
-                        &server_name,
-                        ca.as_deref(),
-                        profile.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(tls) => {
-                            connected = Some(tls);
-                            break;
+            tokio::select! {
+                _ = shutdown.recv() => {
+                    for ft in fake_paths.values() {
+                        ft.close_all().await;
+                    }
+                    _client_firewall_guard.cleanup();
+                    return Ok(());
+                }
+                result = TcpStream::connect(remote) => {
+                    match result {
+                        Ok(tcp) => {
+                            let _ = tcp.set_nodelay(true);
+                            tokio::select! {
+                                _ = shutdown.recv() => {
+                                    for ft in fake_paths.values() {
+                                        ft.close_all().await;
+                                    }
+                                    _client_firewall_guard.cleanup();
+                                    return Ok(());
+                                }
+                                handshake = tls13::client_handshake_with_profile(
+                                    tcp,
+                                    &cfg.psk,
+                                    &server_name,
+                                    ca.as_deref(),
+                                    profile.as_ref(),
+                                ) => {
+                                    match handshake {
+                                        Ok(tls) => {
+                                            connected = Some(tls);
+                                            break;
+                                        }
+                                        Err(e) => last_err = e,
+                                    }
+                                }
+                            }
                         }
-                        Err(e) => last_err = e,
+                        Err(e) => last_err = format!("TLS TCP connect {remote}: {e}"),
                     }
                 }
-                Err(e) => last_err = format!("TLS TCP connect {remote}: {e}"),
             }
         }
         let tls = connected.ok_or(last_err)?;
@@ -2120,39 +2140,51 @@ async fn run_client(
                                     {
                                         tls_out_tx = Some(tx);
                                     }
-                                } else if let Ok(tcp) = TcpStream::connect(remote).await {
-                                    if let Ok(tls) = tls13::client_handshake_with_profile(
-                                        tcp,
-                                        &cfg.psk,
-                                        &server_name,
-                                        ca.as_deref(),
-                                        profile.as_ref(),
-                                    )
-                                    .await
-                                    {
-                                        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
-                                        let (mut rd, mut wr) = tls.split();
-                                        let frame_tx = tls_in_tx.clone();
-                                        tokio::spawn(async move {
-                                            while let Some(pkt) = out_rx.recv().await {
-                                                if wr.write_frame(&pkt).await.is_err() {
-                                                    break;
-                                                }
-                                            }
-                                        });
-                                        tokio::spawn(async move {
-                                            loop {
-                                                match rd.read_frame().await {
-                                                    Ok(pkt) => {
-                                                        if frame_tx.send(pkt).await.is_err() {
+                                } else {
+                                    tokio::select! {
+                                        _ = shutdown.recv() => {
+                                            session.save_path_memory(&server, &net_fp, wall_secs());
+                                            eprintln!("[kaze] client shutting down");
+                                            break;
+                                        }
+                                        handshake = async {
+                                            let tcp = TcpStream::connect(remote).await.ok()?;
+                                            tls13::client_handshake_with_profile(
+                                                tcp,
+                                                &cfg.psk,
+                                                &server_name,
+                                                ca.as_deref(),
+                                                profile.as_ref(),
+                                            )
+                                            .await
+                                            .ok()
+                                        } => {
+                                            if let Some(tls) = handshake {
+                                                let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
+                                                let (mut rd, mut wr) = tls.split();
+                                                let frame_tx = tls_in_tx.clone();
+                                                tokio::spawn(async move {
+                                                    while let Some(pkt) = out_rx.recv().await {
+                                                        if wr.write_frame(&pkt).await.is_err() {
                                                             break;
                                                         }
                                                     }
-                                                    Err(_) => break,
-                                                }
+                                                });
+                                                tokio::spawn(async move {
+                                                    loop {
+                                                        match rd.read_frame().await {
+                                                            Ok(pkt) => {
+                                                                if frame_tx.send(pkt).await.is_err() {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Err(_) => break,
+                                                        }
+                                                    }
+                                                });
+                                                tls_out_tx = Some(out_tx);
                                             }
-                                        });
-                                        tls_out_tx = Some(out_tx);
+                                        }
                                     }
                                 }
                                 session.metrics.record_loop_trigger("path", "port_failover");
@@ -2765,5 +2797,24 @@ mod cli_tests {
             .expect("shutdown task panicked");
         assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!still_active);
+    }
+
+    #[test]
+    fn rejected_session_packet_does_not_observe_peer_mss() {
+        let mut cfg = kaze::config::KazeConfig::new(vec![0x22u8; 32]).unwrap();
+        cfg.carrier.allow_faketcp = true;
+        let mut sess =
+            kaze::session::KazeSession::new(false, cfg, Some(7), kaze::wire::cap::ALL, true, None);
+        sess.attach_carrier("fake-0".into(), "faketcp".into());
+        sess.activate("fake-0");
+        let accepted = sess.on_packet(b"not-a-valid-kaze-packet", "fake-0", 1.0);
+        assert!(!accepted);
+        if accepted {
+            if let Some(mss) = session_mss_for_peer(Some(536)) {
+                sess.observe_peer_mss(mss);
+            }
+        }
+        assert_eq!(sess.peer_mss, None);
+        assert_eq!(sess.mtu_budget.outer_pmtu, 1450);
     }
 }
