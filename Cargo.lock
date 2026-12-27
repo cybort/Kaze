@@ -411,6 +411,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "socket2",
  "tokio",
  "windows-sys 0.59.0",
  "x25519-dalek",

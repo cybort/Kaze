@@ -4,6 +4,7 @@
 //! stack from emitting spurious RST packets for fake-TCP flows, and removes
 //! those rules automatically when [`FirewallGuard`] is dropped.
 
+use std::net::{IpAddr, SocketAddr};
 use std::process::{Command, Stdio};
 
 /// Target endpoints and scoping metadata for fake-TCP firewall rules.
@@ -14,6 +15,8 @@ pub struct FirewallSpec {
     pub ipv6: bool,
     pub is_server: bool,
     pub tag: String,
+    pub local_ips: Vec<IpAddr>,
+    pub remotes: Vec<SocketAddr>,
 }
 
 impl FirewallSpec {
@@ -54,7 +57,20 @@ impl FirewallSpec {
             ipv6,
             is_server,
             tag,
+            local_ips: Vec::new(),
+            remotes: Vec::new(),
         }
+    }
+
+    pub fn with_scope(mut self, mut local_ips: Vec<IpAddr>, mut remotes: Vec<SocketAddr>) -> Self {
+        local_ips.retain(|ip| !ip.is_unspecified());
+        local_ips.sort();
+        local_ips.dedup();
+        remotes.sort();
+        remotes.dedup();
+        self.local_ips = local_ips;
+        self.remotes = remotes;
+        self
     }
 
     pub fn is_empty(&self) -> bool {
@@ -238,17 +254,88 @@ pub fn build_iptables_rules(spec: &FirewallSpec) -> Vec<IptablesRule> {
     rules
 }
 
+fn sanitize_rule_token(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn concrete_local_ips(spec: &FirewallSpec) -> Vec<IpAddr> {
+    spec.local_ips
+        .iter()
+        .copied()
+        .filter(|ip| ip.is_ipv4() == spec.ipv4 || ip.is_ipv6() == spec.ipv6)
+        .filter(|ip| (ip.is_ipv4() && spec.ipv4) || (ip.is_ipv6() && spec.ipv6))
+        .collect()
+}
+
+/// Return true when a TCP listener already occupies `port` on the given local IPs.
+pub fn tcp_port_has_listener(port: u16, local_ips: &[IpAddr], ipv4: bool, ipv6: bool) -> bool {
+    let mut candidates = Vec::new();
+    if local_ips.is_empty() {
+        if ipv4 {
+            candidates.push(SocketAddr::from(([0, 0, 0, 0], port)));
+        }
+        if ipv6 {
+            candidates.push(SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port)));
+        }
+    } else {
+        for ip in local_ips {
+            candidates.push(SocketAddr::new(*ip, port));
+        }
+    }
+    candidates
+        .into_iter()
+        .any(|addr| std::net::TcpListener::bind(addr).is_err())
+}
+
 /// Build Windows `netsh advfirewall firewall` commands with unique rule names.
 pub fn build_netsh_install_commands(spec: &FirewallSpec) -> Vec<(String, CommandSpec)> {
     if spec.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
+    let local_ips = concrete_local_ips(spec);
     for &port in &spec.ports {
-        let name = format!("KazeFakeTcp_{}_in_{port}", spec.tag);
-        let cmd = CommandSpec::new(
-            "netsh",
-            vec![
+        let scopes: Vec<(Option<IpAddr>, Option<SocketAddr>)> = if spec.remotes.is_empty() {
+            if local_ips.is_empty() {
+                vec![(None, None)]
+            } else {
+                local_ips
+                    .iter()
+                    .copied()
+                    .map(|ip| (Some(ip), None))
+                    .collect()
+            }
+        } else {
+            let mut pairs = Vec::new();
+            for remote in &spec.remotes {
+                if local_ips.is_empty() {
+                    pairs.push((None, Some(*remote)));
+                } else {
+                    for ip in &local_ips {
+                        if ip.is_ipv4() == remote.is_ipv4() {
+                            pairs.push((Some(*ip), Some(*remote)));
+                        }
+                    }
+                }
+            }
+            pairs
+        };
+        for (local_ip, remote) in scopes {
+            let mut name = format!("KazeFakeTcp_{}_in_{port}", spec.tag);
+            if let Some(ip) = local_ip {
+                name.push_str(&format!("_lip_{}", sanitize_rule_token(&ip.to_string())));
+            }
+            if let Some(remote) = remote {
+                name.push_str(&format!(
+                    "_rip_{}_rp_{}",
+                    sanitize_rule_token(&remote.ip().to_string()),
+                    remote.port()
+                ));
+            }
+            let mut args = vec![
                 "advfirewall".into(),
                 "firewall".into(),
                 "add".into(),
@@ -258,11 +345,39 @@ pub fn build_netsh_install_commands(spec: &FirewallSpec) -> Vec<(String, Command
                 "action=block".into(),
                 "protocol=TCP".into(),
                 format!("localport={port}"),
-            ],
-        );
-        out.push((name, cmd));
+            ];
+            if let Some(ip) = local_ip {
+                args.push(format!("localip={ip}"));
+            }
+            if let Some(remote) = remote {
+                args.push(format!("remoteip={}", remote.ip()));
+                args.push(format!("remoteport={}", remote.port()));
+            }
+            out.push((name, CommandSpec::new("netsh", args)));
+        }
     }
     out
+}
+
+/// Parse `pfctl -s info` output and report whether PF is enabled.
+pub fn pf_status_enabled(info: &str) -> bool {
+    info.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.eq_ignore_ascii_case("Status: Enabled")
+            || trimmed.to_ascii_lowercase().starts_with("status: enabled")
+    })
+}
+
+/// Return true when the main PF ruleset evaluates the named anchor.
+pub fn pf_ruleset_evaluates_anchor(rules: &str, tag: &str) -> bool {
+    let quoted = format!("anchor \"{tag}\"");
+    let bare = format!("anchor {tag}");
+    rules.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.contains(&quoted)
+            || trimmed.split_whitespace().eq(["anchor", tag])
+            || trimmed.contains(&bare)
+    })
 }
 
 /// Build Windows `netsh advfirewall firewall delete rule` cleanup commands.
@@ -423,6 +538,27 @@ impl Drop for FirewallGuard {
 }
 
 #[allow(dead_code)]
+fn run_command_output(program: &str, args: &[&str]) -> Result<String, String> {
+    let out = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("failed to spawn {program}: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(format!(
+            "{program} exited with {}: {}",
+            out.status,
+            stderr.trim()
+        ))
+    }
+}
+
+#[allow(dead_code)]
 fn run_command(spec: &CommandSpec) -> Result<(), String> {
     let out = Command::new(&spec.program)
         .args(&spec.args)
@@ -514,6 +650,18 @@ fn install_platform(spec: &FirewallSpec) -> Result<ActiveBackend, String> {
 
 #[cfg(windows)]
 fn install_platform(spec: &FirewallSpec) -> Result<ActiveBackend, String> {
+    if spec.is_server {
+        for &port in &spec.ports {
+            if tcp_port_has_listener(port, &spec.local_ips, spec.ipv4, spec.ipv6) {
+                eprintln!(
+                    "[kaze] warning: skip auto-firewall on TCP port {port}; an unrelated listener already occupies it"
+                );
+                return Err(format!(
+                    "refusing to install Windows fake-TCP firewall rules on occupied port {port}"
+                ));
+            }
+        }
+    }
     let commands = build_netsh_install_commands(spec);
     let mut installed = Vec::new();
     for (name, cmd) in commands {
@@ -547,7 +695,19 @@ fn install_platform(spec: &FirewallSpec) -> Result<ActiveBackend, String> {
     let Some(script) = build_pf_install_script(spec) else {
         return Err("no pf rules generated".into());
     };
+    let info = run_command_output("pfctl", &["-s", "info"])?;
+    if !pf_status_enabled(&info) {
+        return Err("pf is disabled; refusing to report auto-firewall active".into());
+    }
     run_command_with_stdin("pfctl", &["-a", &spec.tag, "-f", "-"], &script)?;
+    let rules = run_command_output("pfctl", &["-sr"])?;
+    if !pf_ruleset_evaluates_anchor(&rules, &spec.tag) {
+        let _ = run_command(&build_pf_cleanup_command(&spec.tag));
+        return Err(format!(
+            "pf main ruleset does not evaluate anchor {}; refusing to report auto-firewall active",
+            spec.tag
+        ));
+    }
     Ok(ActiveBackend::Pf {
         anchor: spec.tag.clone(),
     })
@@ -675,6 +835,54 @@ mod tests {
         assert!(clean[0]
             .args
             .contains(&"name=KazeFakeTcp_kaze_win_in_443".to_string()));
+    }
+
+    #[test]
+    fn windows_netsh_scopes_localip_and_remote_peer() {
+        let spec = FirewallSpec::with_tag(vec![55555], true, false, false, "kaze_cli").with_scope(
+            vec!["192.0.2.10".parse().unwrap()],
+            vec!["198.51.100.20:443".parse().unwrap()],
+        );
+        let cmds = build_netsh_install_commands(&spec);
+        assert_eq!(cmds.len(), 1);
+        assert!(cmds[0].1.args.contains(&"localip=192.0.2.10".to_string()));
+        assert!(cmds[0]
+            .1
+            .args
+            .contains(&"remoteip=198.51.100.20".to_string()));
+        assert!(cmds[0].1.args.contains(&"remoteport=443".to_string()));
+        assert!(cmds[0].0.contains("lip_192_0_2_10"));
+        assert!(cmds[0].0.contains("rp_443"));
+    }
+
+    #[test]
+    fn tcp_listener_occupancy_detects_bound_server_port() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(tcp_port_has_listener(
+            port,
+            &["127.0.0.1".parse().unwrap()],
+            true,
+            false
+        ));
+        drop(listener);
+        assert!(!tcp_port_has_listener(
+            port,
+            &["127.0.0.1".parse().unwrap()],
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn pf_activation_requires_enabled_status_and_anchor_rule() {
+        assert!(pf_status_enabled("Status: Enabled for 0 days\n"));
+        assert!(!pf_status_enabled("Status: Disabled\n"));
+        assert!(pf_ruleset_evaluates_anchor(
+            "anchor \"kaze_pf\" all\n",
+            "kaze_pf"
+        ));
+        assert!(!pf_ruleset_evaluates_anchor("block drop all\n", "kaze_pf"));
     }
 
     #[test]

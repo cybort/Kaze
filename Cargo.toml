@@ -24,6 +24,7 @@ hmac = "0.12"
 lexis-text-cipher = { path = "crates/lexis-text-cipher" }
 libc = "0.2"
 rand = "0.8"
+socket2 = "0.6"
 rustls-pemfile = "2"
 rustls-pki-types = "1"
 rustls-webpki = { version = "0.103", default-features = false, features = ["alloc", "std", "aws-lc-rs"] }

@@ -2,7 +2,7 @@
 use crate::profile::{TcpStackKind, TcpStackProfile};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
@@ -180,14 +180,26 @@ pub fn clamp_peer_mss(mss: u16, ipv6: bool) -> u16 {
 }
 
 /// Allocate a real non-zero ephemeral local port for raw fake-TCP client sockets.
-pub fn allocate_ephemeral_port(
-    local: SocketAddr,
-) -> Result<(SocketAddr, std::net::UdpSocket), String> {
-    let guard = std::net::UdpSocket::bind(local)
+///
+/// The returned TCP socket is bound but not listening, and it does not enable
+/// `SO_REUSEADDR` / `SO_REUSEPORT`, so the OS TCP port table reserves the port
+/// for as long as the guard stays alive.
+pub fn allocate_ephemeral_port(local: SocketAddr) -> Result<(SocketAddr, socket2::Socket), String> {
+    let domain = if local.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let guard = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+        .map_err(|e| format!("allocate ephemeral fake-tcp TCP socket on {local}: {e}"))?;
+    guard
+        .bind(&local.into())
         .map_err(|e| format!("allocate ephemeral fake-tcp port on {local}: {e}"))?;
     let bound = guard
         .local_addr()
-        .map_err(|e| format!("query ephemeral fake-tcp port: {e}"))?;
+        .map_err(|e| format!("query ephemeral fake-tcp port: {e}"))?
+        .as_socket()
+        .ok_or_else(|| "ephemeral fake-tcp bind returned a non-IP address".to_string())?;
     if bound.port() == 0 {
         return Err("OS returned port 0 for ephemeral fake-tcp bind".into());
     }
@@ -487,6 +499,8 @@ struct Conn {
     challenge_ack_window_start: std::time::Instant,
     challenge_acks_sent: u32,
     created: std::time::Instant,
+    closing_since: Option<std::time::Instant>,
+    pending_fin_seq: Option<u32>,
 }
 
 impl Conn {
@@ -510,6 +524,15 @@ impl Conn {
             challenge_ack_window_start: now,
             challenge_acks_sent: 0,
             created: now,
+            closing_since: None,
+            pending_fin_seq: None,
+        }
+    }
+
+    fn enter_closing(&mut self, state: State) {
+        self.state = state;
+        if self.closing_since.is_none() {
+            self.closing_since = Some(std::time::Instant::now());
         }
     }
 
@@ -566,11 +589,13 @@ pub struct FakeTcp {
     local: SocketAddr,
     stack: TcpStackProfile,
     is_raw: bool,
-    _port_guard: Option<std::net::UdpSocket>,
+    _port_guard: Option<socket2::Socket>,
     conns: Mutex<HashMap<SocketAddr, Conn>>,
     min_peer_mss: AtomicU16,
     wire: Wire,
     inbox: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
+    #[cfg(test)]
+    fail_sends: AtomicBool,
 }
 
 enum Wire {
@@ -591,10 +616,22 @@ struct RawIo {
     remotes: Vec<SocketAddr>,
     #[cfg(windows)]
     is_server: bool,
+    shutdown: Arc<AtomicBool>,
+    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for RawIo {
     fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        {
+            let _ = windivert_shutdown(self.handle);
+        }
+        if let Ok(mut worker) = self.worker.lock() {
+            if let Some(handle) = worker.take() {
+                let _ = handle.join();
+            }
+        }
         #[cfg(target_os = "linux")]
         unsafe {
             libc::close(self.fd);
@@ -628,7 +665,7 @@ impl FakeTcp {
                 local
             };
             let raw = RawIo::open(effective_local, &remotes, is_server)?;
-            raw.spawn_recv(tx.clone());
+            raw.spawn_recv(tx.clone())?;
             (Wire::Raw(raw), effective_local, true)
         } else {
             let sock = Arc::new(
@@ -657,6 +694,8 @@ impl FakeTcp {
             min_peer_mss: AtomicU16::new(0),
             wire,
             inbox: Mutex::new(rx),
+            #[cfg(test)]
+            fail_sends: AtomicBool::new(false),
         })
     }
 
@@ -806,14 +845,15 @@ impl FakeTcp {
 
     /// Initiate a graceful FIN|ACK teardown with `remote`.
     pub async fn close_conn(&self, remote: SocketAddr) -> Result<(), String> {
-        let pkt = {
+        let (pkt, fin_seq) = {
             let mut conns = self.conns.lock().await;
             let Some(conn) = conns.get_mut(&remote) else {
                 return Ok(());
             };
-            if conn.state != State::Established {
+            if conn.state != State::Established && conn.pending_fin_seq.is_none() {
                 return Ok(());
             }
+            let fin_seq = conn.pending_fin_seq.unwrap_or(conn.snd_nxt);
             let ip_id = conn.next_ip_id(false, self.stack);
             let window = conn.next_window(self.stack, 0);
             let src = if self.is_raw {
@@ -824,7 +864,7 @@ impl FakeTcp {
             let pkt = TcpPacket {
                 src,
                 dst: remote,
-                seq: conn.snd_nxt,
+                seq: fin_seq,
                 ack: conn.rcv_nxt,
                 flags: TCP_FIN | TCP_ACK,
                 window,
@@ -835,11 +875,28 @@ impl FakeTcp {
                 payload: Vec::new(),
                 ipv6: remote.is_ipv6(),
             };
-            conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
-            conn.state = State::FinWait1;
-            pkt
+            (pkt, fin_seq)
         };
-        self.send_raw(&encode(&pkt), remote).await
+        match self.send_raw(&encode(&pkt), remote).await {
+            Ok(()) => {
+                let mut conns = self.conns.lock().await;
+                if let Some(conn) = conns.get_mut(&remote) {
+                    if conn.snd_nxt == fin_seq {
+                        conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+                    }
+                    conn.pending_fin_seq = None;
+                    conn.enter_closing(State::FinWait1);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let mut conns = self.conns.lock().await;
+                if let Some(conn) = conns.get_mut(&remote) {
+                    conn.pending_fin_seq = Some(fin_seq);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Gracefully send FIN|ACK to all established peers.
@@ -1012,49 +1069,22 @@ impl FakeTcp {
                 {
                     let mut conns = self.conns.lock().await;
                     if let Some(conn) = conns.get_mut(&pkt.src) {
-                        let ts = extract_ts(&pkt.options);
-                        if ts != 0 {
-                            conn.ts_recent = ts;
-                        }
-                        let payload_len = pkt.payload.len() as u32;
-                        conn.rcv_nxt = pkt.seq.wrapping_add(payload_len).wrapping_add(1);
-                        if !pkt.payload.is_empty() {
-                            delivered = Some((pkt.src, pkt.payload.clone()));
-                        }
-                        let ack_ip_id = conn.next_ip_id(false, self.stack);
-                        let ack_wnd = conn.next_window(self.stack, 0);
-                        replies.push(TcpPacket {
-                            src: self.reply_source(pkt.dst),
-                            dst: pkt.src,
-                            seq: conn.snd_nxt,
-                            ack: conn.rcv_nxt,
-                            flags: TCP_ACK,
-                            window: ack_wnd,
-                            ttl: self.stack.ttl,
-                            df: self.stack.df,
-                            ip_id: ack_ip_id,
-                            options: established_options_for_stack(
-                                self.stack,
-                                now_ts(),
-                                conn.ts_recent,
-                            ),
-                            payload: Vec::new(),
-                            ipv6: pkt.ipv6,
-                        });
-                        match conn.state {
-                            State::Established | State::SynRecv => {
-                                let fin_ip_id = conn.next_ip_id(false, self.stack);
-                                let fin_wnd = conn.next_window(self.stack, 0);
+                        let wnd = u32::from(conn.current_window) << self.stack.window_scale;
+                        match classify_fin_seq(pkt.seq, conn.rcv_nxt, wnd) {
+                            FinSeqAction::Drop => {}
+                            FinSeqAction::Wait => {
+                                let ack_ip_id = conn.next_ip_id(false, self.stack);
+                                let ack_wnd = conn.next_window(self.stack, 0);
                                 replies.push(TcpPacket {
                                     src: self.reply_source(pkt.dst),
                                     dst: pkt.src,
                                     seq: conn.snd_nxt,
                                     ack: conn.rcv_nxt,
-                                    flags: TCP_FIN | TCP_ACK,
-                                    window: fin_wnd,
+                                    flags: TCP_ACK,
+                                    window: ack_wnd,
                                     ttl: self.stack.ttl,
                                     df: self.stack.df,
-                                    ip_id: fin_ip_id,
+                                    ip_id: ack_ip_id,
                                     options: established_options_for_stack(
                                         self.stack,
                                         now_ts(),
@@ -1063,11 +1093,66 @@ impl FakeTcp {
                                     payload: Vec::new(),
                                     ipv6: pkt.ipv6,
                                 });
-                                conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
-                                conn.state = State::LastAck;
                             }
-                            State::FinWait1 | State::LastAck | State::SynSent => {
-                                conns.remove(&pkt.src);
+                            FinSeqAction::Accept => {
+                                let ts = extract_ts(&pkt.options);
+                                if ts != 0 {
+                                    conn.ts_recent = ts;
+                                }
+                                let payload_len = pkt.payload.len() as u32;
+                                conn.rcv_nxt = pkt.seq.wrapping_add(payload_len).wrapping_add(1);
+                                if !pkt.payload.is_empty() {
+                                    delivered = Some((pkt.src, pkt.payload.clone()));
+                                }
+                                let ack_ip_id = conn.next_ip_id(false, self.stack);
+                                let ack_wnd = conn.next_window(self.stack, 0);
+                                replies.push(TcpPacket {
+                                    src: self.reply_source(pkt.dst),
+                                    dst: pkt.src,
+                                    seq: conn.snd_nxt,
+                                    ack: conn.rcv_nxt,
+                                    flags: TCP_ACK,
+                                    window: ack_wnd,
+                                    ttl: self.stack.ttl,
+                                    df: self.stack.df,
+                                    ip_id: ack_ip_id,
+                                    options: established_options_for_stack(
+                                        self.stack,
+                                        now_ts(),
+                                        conn.ts_recent,
+                                    ),
+                                    payload: Vec::new(),
+                                    ipv6: pkt.ipv6,
+                                });
+                                match conn.state {
+                                    State::Established | State::SynRecv => {
+                                        let fin_ip_id = conn.next_ip_id(false, self.stack);
+                                        let fin_wnd = conn.next_window(self.stack, 0);
+                                        replies.push(TcpPacket {
+                                            src: self.reply_source(pkt.dst),
+                                            dst: pkt.src,
+                                            seq: conn.snd_nxt,
+                                            ack: conn.rcv_nxt,
+                                            flags: TCP_FIN | TCP_ACK,
+                                            window: fin_wnd,
+                                            ttl: self.stack.ttl,
+                                            df: self.stack.df,
+                                            ip_id: fin_ip_id,
+                                            options: established_options_for_stack(
+                                                self.stack,
+                                                now_ts(),
+                                                conn.ts_recent,
+                                            ),
+                                            payload: Vec::new(),
+                                            ipv6: pkt.ipv6,
+                                        });
+                                        conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+                                        conn.enter_closing(State::LastAck);
+                                    }
+                                    State::FinWait1 | State::LastAck | State::SynSent => {
+                                        conns.remove(&pkt.src);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1118,12 +1203,21 @@ impl FakeTcp {
 
     async fn expire_half_open(&self) {
         let mut conns = self.conns.lock().await;
-        conns.retain(|_, c| {
-            matches!(c.state, State::Established) || c.created.elapsed() < HALF_OPEN_TTL
+        conns.retain(|_, c| match c.state {
+            State::Established => true,
+            State::SynSent | State::SynRecv => c.created.elapsed() < HALF_OPEN_TTL,
+            State::FinWait1 | State::LastAck => c
+                .closing_since
+                .map(|since| since.elapsed() < HALF_OPEN_TTL)
+                .unwrap_or(true),
         });
     }
 
     async fn send_raw(&self, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_sends.load(Ordering::SeqCst) {
+            return Err("injected fake-tcp send failure".into());
+        }
         match &self.wire {
             Wire::Udp(sock) => sock
                 .send_to(packet, remote)
@@ -1155,6 +1249,23 @@ fn extract_ts(opts: &[u8]) -> u32 {
         }
     }
     0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FinSeqAction {
+    Accept,
+    Wait,
+    Drop,
+}
+
+fn classify_fin_seq(seq: u32, rcv_nxt: u32, window: u32) -> FinSeqAction {
+    if seq == rcv_nxt {
+        FinSeqAction::Accept
+    } else if seq.wrapping_sub(rcv_nxt) < window.max(1) {
+        FinSeqAction::Wait
+    } else {
+        FinSeqAction::Drop
+    }
 }
 
 fn now_ts() -> u32 {
@@ -1207,7 +1318,12 @@ impl RawIo {
             if fd < 0 {
                 return Err("raw socket requires CAP_NET_RAW".into());
             }
-            Ok(Self { fd, ipv6 })
+            Ok(Self {
+                fd,
+                ipv6,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                worker: std::sync::Mutex::new(None),
+            })
         }
         #[cfg(windows)]
         {
@@ -1218,6 +1334,8 @@ impl RawIo {
                 local,
                 remotes: remotes.to_vec(),
                 is_server,
+                shutdown: Arc::new(AtomicBool::new(false)),
+                worker: std::sync::Mutex::new(None),
             })
         }
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -1227,22 +1345,61 @@ impl RawIo {
         }
     }
 
-    fn spawn_recv(&self, tx: mpsc::Sender<(SocketAddr, Vec<u8>)>) {
+    fn spawn_recv(&self, tx: mpsc::Sender<(SocketAddr, Vec<u8>)>) -> Result<(), String> {
+        let shutdown = self.shutdown.clone();
         #[cfg(target_os = "linux")]
         {
             let fd = self.fd;
-            std::thread::spawn(move || {
+            let handle = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 loop {
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
+                    if ready < 0 {
+                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if err == libc::EINTR {
+                            continue;
+                        }
+                        break;
+                    }
+                    if ready == 0 {
+                        continue;
+                    }
+                    if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                        break;
+                    }
                     let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
-                    if n <= 0 {
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                        if err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n == 0 {
                         continue;
                     }
                     if let Ok(pkt) = decode(&buf[..n as usize]) {
-                        let _ = tx.blocking_send((pkt.src, buf[..n as usize].to_vec()));
+                        if tx
+                            .blocking_send((pkt.src, buf[..n as usize].to_vec()))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
             });
+            *self
+                .worker
+                .lock()
+                .map_err(|_| "raw receive worker lock poisoned".to_string())? = Some(handle);
         }
         #[cfg(windows)]
         {
@@ -1250,29 +1407,45 @@ impl RawIo {
             let local = self.local;
             let remotes = self.remotes.clone();
             let is_server = self.is_server;
-            std::thread::spawn(move || {
+            let join = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 loop {
+                    if shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
                     match windivert_recv(handle, &mut buf) {
                         Ok((n, addr)) if n > 0 => match decode(&buf[..n]) {
                             Ok(pkt)
                                 if windivert_should_accept(&pkt, local, &remotes, is_server) =>
                             {
-                                let _ = tx.blocking_send((pkt.src, buf[..n].to_vec()));
+                                if tx.blocking_send((pkt.src, buf[..n].to_vec())).is_err() {
+                                    break;
+                                }
                             }
                             _ => {
                                 let _ = windivert_reinject(handle, &buf[..n], &addr);
                             }
                         },
-                        _ => continue,
+                        Ok(_) => continue,
+                        Err(_) => {
+                            if shutdown.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
                     }
                 }
             });
+            *self
+                .worker
+                .lock()
+                .map_err(|_| "raw receive worker lock poisoned".to_string())? = Some(join);
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
-            let _ = tx;
+            let _ = (tx, shutdown);
         }
+        Ok(())
     }
 
     fn send(&self, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
@@ -1422,6 +1595,28 @@ fn windivert_open(filter: &str) -> Result<isize, String> {
             Err(format!("WinDivertOpen failed for filter: {filter}"))
         } else {
             Ok(handle)
+        }
+    }
+}
+
+#[cfg(windows)]
+const WINDIVERT_SHUTDOWN_BOTH: u32 = 0x3;
+
+#[cfg(windows)]
+fn windivert_shutdown(handle: isize) -> Result<(), String> {
+    unsafe {
+        let module = windivert_module()?;
+        type ShutdownFn = unsafe extern "system" fn(isize, u32) -> i32;
+        let shutdown = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            module,
+            b"WinDivertShutdown\0".as_ptr(),
+        )
+        .ok_or("WinDivertShutdown missing")?;
+        let shutdown: ShutdownFn = std::mem::transmute(shutdown);
+        if shutdown(handle, WINDIVERT_SHUTDOWN_BOTH) == 0 {
+            Err("WinDivertShutdown failed".into())
+        } else {
+            Ok(())
         }
     }
 }
@@ -1989,5 +2184,314 @@ mod tests {
         let _ = tokio::join!(b_fin_pump, a_fin_pump);
         assert!(a.conns.lock().await.is_empty());
         assert!(b.conns.lock().await.is_empty());
+    }
+
+    #[test]
+    fn ephemeral_tcp_guard_blocks_second_exclusive_bind() {
+        let (addr, guard) = allocate_ephemeral_port("127.0.0.1:0".parse().unwrap()).unwrap();
+        assert_ne!(addr.port(), 0);
+        let second = std::net::TcpListener::bind(addr);
+        assert!(
+            second.is_err(),
+            "exclusive TCP bind must fail while the unbound listener guard is alive"
+        );
+        drop(guard);
+        let rebound = std::net::TcpListener::bind(addr);
+        assert!(
+            rebound.is_ok(),
+            "port should be reusable after the guard drops"
+        );
+    }
+
+    #[test]
+    fn classify_fin_seq_accepts_exact_waits_in_window_and_drops_stale() {
+        assert_eq!(classify_fin_seq(1000, 1000, 65536), FinSeqAction::Accept);
+        assert_eq!(classify_fin_seq(1010, 1000, 65536), FinSeqAction::Wait);
+        assert_eq!(classify_fin_seq(999, 1000, 65536), FinSeqAction::Drop);
+        assert_eq!(
+            classify_fin_seq(1000 + 65536, 1000, 65536),
+            FinSeqAction::Drop
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_fin_does_not_close_established_connection() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let a = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let b = Arc::new(
+            FakeTcp::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::linux(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let local_b = b.local;
+        let pump = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                loop {
+                    if b.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.connect(local_b).await.unwrap();
+        a.wait_established(local_b).await.unwrap();
+        let rcv_nxt = b.conns.lock().await.get(&a.local).unwrap().rcv_nxt;
+        let stale = TcpPacket {
+            src: a.local,
+            dst: local_b,
+            seq: rcv_nxt.wrapping_sub(40),
+            ack: 0,
+            flags: TCP_FIN | TCP_ACK,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 7,
+            options: Vec::new(),
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        a.send_raw(&encode(&stale), local_b).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        {
+            let conns = b.conns.lock().await;
+            let conn = conns
+                .get(&a.local)
+                .expect("stale FIN must not drop the conn");
+            assert_eq!(conn.state, State::Established);
+            assert_eq!(conn.rcv_nxt, rcv_nxt);
+        }
+        a.send_frame(local_b, b"still-open").await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        a.send_frame(local_b, b"still-open-2").await.unwrap();
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn aged_connection_completes_fin_handshake_after_created_backdate() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let a = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let b = Arc::new(
+            FakeTcp::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::linux(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let local_b = b.local;
+        let b_pump = {
+            let b = b.clone();
+            tokio::spawn(async move {
+                loop {
+                    if b.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let a_pump = {
+            let a = a.clone();
+            tokio::spawn(async move {
+                loop {
+                    if a.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.connect(local_b).await.unwrap();
+        a.wait_established(local_b).await.unwrap();
+        {
+            let mut conns = a.conns.lock().await;
+            let conn = conns.get_mut(&local_b).unwrap();
+            conn.created = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(11))
+                .unwrap();
+        }
+        {
+            let mut conns = b.conns.lock().await;
+            let conn = conns.get_mut(&a.local).unwrap();
+            conn.created = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(11))
+                .unwrap();
+        }
+        a.close_conn(local_b).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            a.conns.lock().await.is_empty(),
+            "aged FinWait1 connection must still finish the 4-way close"
+        );
+        assert!(b.conns.lock().await.is_empty());
+        b_pump.abort();
+        a_pump.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_fin_send_retries_with_same_sequence() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let a = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let b = FakeTcp::bind_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            vec![],
+            TcpStackProfile::linux(),
+            true,
+        )
+        .await
+        .unwrap();
+        let local_b = b.local;
+        let pump = tokio::spawn({
+            // keep server handshake moving
+            async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        let _ = b.recv_frame().await;
+                    }
+                })
+                .await;
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        a.connect(local_b).await.unwrap();
+        a.wait_established(local_b).await.unwrap();
+        let snd_nxt = a.conns.lock().await.get(&local_b).unwrap().snd_nxt;
+        a.fail_sends.store(true, Ordering::SeqCst);
+        let err = a.close_conn(local_b).await.unwrap_err();
+        assert!(err.contains("injected"));
+        {
+            let conns = a.conns.lock().await;
+            let conn = conns.get(&local_b).unwrap();
+            assert_eq!(conn.state, State::Established);
+            assert_eq!(conn.snd_nxt, snd_nxt);
+            assert_eq!(conn.pending_fin_seq, Some(snd_nxt));
+        }
+        a.fail_sends.store(false, Ordering::SeqCst);
+        a.close_conn(local_b).await.unwrap();
+        {
+            let conns = a.conns.lock().await;
+            let conn = conns.get(&local_b).unwrap();
+            assert_eq!(conn.state, State::FinWait1);
+            assert_eq!(conn.snd_nxt, snd_nxt.wrapping_add(1));
+            assert!(conn.pending_fin_seq.is_none());
+        }
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn peer_mss_is_not_shared_across_connections() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = Arc::new(
+            FakeTcp::bind_with_options(
+                "127.0.0.1:0".parse().unwrap(),
+                vec![],
+                TcpStackProfile::linux(),
+                true,
+            )
+            .await
+            .unwrap(),
+        );
+        let local = server.local;
+        let pump = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                loop {
+                    if server.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let peer_a = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        peer_a.connect(local).await.unwrap();
+        peer_a.wait_established(local).await.unwrap();
+        {
+            let mut conns = server.conns.lock().await;
+            let conn = conns.get_mut(&peer_a.local).unwrap();
+            conn.peer_mss = Some(536);
+        }
+        server.record_peer_mss(536);
+
+        let peer_b = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let syn = TcpPacket {
+            src: peer_b.local,
+            dst: local,
+            seq: 1,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 3,
+            options: vec![1, 1, 4, 2],
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        peer_b.send_raw(&encode(&syn), local).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(server.peer_mss(peer_a.local).await, Some(536));
+        assert_eq!(server.peer_mss(peer_b.local).await, None);
+        assert_eq!(server.learned_peer_mss(), Some(536));
+        pump.abort();
+    }
+
+    #[test]
+    fn repeated_userspace_bind_drop_does_not_leak_workers() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let before = thread_count();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            for _ in 0..12 {
+                let ft = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                    .await
+                    .unwrap();
+                drop(ft);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let after = thread_count();
+        assert!(
+            after <= before + 4,
+            "thread count grew from {before} to {after} after repeated bind/drop"
+        );
+    }
+
+    fn thread_count() -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_dir("/proc/self/task")
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
+        }
     }
 }

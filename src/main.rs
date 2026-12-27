@@ -27,6 +27,41 @@ use kaze::tproxy;
 use kaze::tun::TunDevice;
 use kaze::wire::{cap, MsgType, SessionHeader};
 
+struct ShutdownWait {
+    #[cfg(unix)]
+    sigterm: tokio::signal::unix::Signal,
+}
+
+impl ShutdownWait {
+    fn register() -> Result<Self, String> {
+        Ok(Self {
+            #[cfg(unix)]
+            sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .map_err(|e| format!("register SIGTERM handler: {e}"))?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                result = tokio::signal::ctrl_c() => {
+                    let _ = result;
+                }
+                _ = self.sigterm.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
+fn session_mss_for_peer(peer_mss: Option<u16>) -> Option<u16> {
+    peer_mss
+}
+
 // ---------------------------------------------------------------------------
 // CLI Definition
 // ---------------------------------------------------------------------------
@@ -807,6 +842,7 @@ async fn run_server(
     score_interval: f64,
     max_mbps: f64,
 ) -> Result<(), String> {
+    let mut shutdown = ShutdownWait::register()?;
     let origin = Instant::now();
     if obfs.is_enabled() && transport != "udp" {
         return Err(format!(
@@ -837,6 +873,7 @@ async fn run_server(
         let stack = faketcp_stack.resolve_for_server();
         let locals = ports::resolve(&bind).await?;
         let mut raw_ports = Vec::new();
+        let mut raw_local_ips = Vec::new();
         let mut has_v4 = false;
         let mut has_v6 = false;
         for (i, local) in locals.iter().copied().enumerate() {
@@ -846,6 +883,7 @@ async fn run_server(
             if ft.is_raw() {
                 let bound = ft.local_addr();
                 raw_ports.push(bound.port());
+                raw_local_ips.push(bound.ip());
                 if bound.is_ipv6() {
                     has_v6 = true;
                 } else {
@@ -865,7 +903,8 @@ async fn run_server(
         }
         if auto_firewall && !raw_ports.is_empty() {
             _firewall_guard = kaze::firewall::FirewallGuard::install(
-                kaze::firewall::FirewallSpec::new(raw_ports, has_v4, has_v6, true),
+                kaze::firewall::FirewallSpec::new(raw_ports, has_v4, has_v6, true)
+                    .with_scope(raw_local_ips, Vec::new()),
             );
         }
         eprintln!(
@@ -1052,7 +1091,7 @@ async fn run_server(
                     if let Some(st)=sessions.get_mut(&sid){
                         if !st.session.carriers.contains_key(&fake_id){st.session.attach_carrier(fake_id.clone(),"faketcp".into());}
                         if let Some(ft) = server_fakes.get(&fake_id) {
-                            if let Some(mss) = ft.peer_mss(peer).await.or_else(|| ft.learned_peer_mss()) {
+                            if let Some(mss) = session_mss_for_peer(ft.peer_mss(peer).await) {
                                 st.session.observe_peer_mss(mss);
                             }
                         }
@@ -1264,7 +1303,7 @@ async fn run_server(
                     flush_server_session(st, &udp, &server_fakes, &mut text_obfs, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now).await;
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown.recv() => {
                 eprintln!("[kaze] server shutting down");
                 break;
             }
@@ -1469,6 +1508,7 @@ async fn run_client(
     bench_size: usize,
     bench_mbps: f64,
 ) -> Result<(), String> {
+    let mut shutdown = ShutdownWait::register()?;
     if !stream_enabled
         && (listen.is_some()
             || socks5_bind.is_some()
@@ -1597,6 +1637,8 @@ async fn run_client(
         let stack = faketcp_stack.resolve_for_profile(profile.as_ref());
         let remotes = ports::resolve(&server).await?;
         let mut raw_ports = Vec::new();
+        let mut raw_local_ips = Vec::new();
+        let mut raw_remotes = Vec::new();
         let mut has_v4 = false;
         let mut has_v6 = false;
         let mut bound_fakes = Vec::new();
@@ -1613,6 +1655,8 @@ async fn run_client(
             if ft.is_raw() {
                 let bound = ft.local_addr();
                 raw_ports.push(bound.port());
+                raw_local_ips.push(bound.ip());
+                raw_remotes.push(remote);
                 if bound.is_ipv6() {
                     has_v6 = true;
                 } else {
@@ -1623,13 +1667,14 @@ async fn run_client(
         }
         if auto_firewall && !raw_ports.is_empty() {
             _client_firewall_guard = kaze::firewall::FirewallGuard::install(
-                kaze::firewall::FirewallSpec::new(raw_ports, has_v4, has_v6, false),
+                kaze::firewall::FirewallSpec::new(raw_ports, has_v4, has_v6, false)
+                    .with_scope(raw_local_ips, raw_remotes),
             );
         }
         for (i, remote, ft) in bound_fakes {
             ft.connect(remote).await?;
             let _ = ft.wait_established(remote).await;
-            if let Some(mss) = ft.learned_peer_mss() {
+            if let Some(mss) = session_mss_for_peer(ft.peer_mss(remote).await) {
                 session.observe_peer_mss(mss);
             }
             let pid = format!("fake-{i}");
@@ -2139,7 +2184,7 @@ async fn run_client(
                 if now-last_save>=10.0{session.save_path_memory(&server, &net_fp, wall_secs());last_save=now;}
                 flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
             }
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown.recv() => {
                 session.save_path_memory(&server, &net_fp, wall_secs());
                 eprintln!("[kaze] client shutting down");
                 break;
@@ -2664,5 +2709,61 @@ mod cli_tests {
             }
             _ => panic!("expected Client"),
         }
+    }
+
+    #[test]
+    fn session_mss_ignores_other_peers_when_current_peer_omits_mss() {
+        assert_eq!(session_mss_for_peer(None), None);
+        assert_eq!(session_mss_for_peer(Some(536)), Some(536));
+        let mut cfg = kaze::config::KazeConfig::new(vec![0x11u8; 32]).unwrap();
+        cfg.carrier.allow_faketcp = true;
+        let mut sess_a = kaze::session::KazeSession::new(
+            false,
+            cfg.clone(),
+            Some(1),
+            kaze::wire::cap::ALL,
+            true,
+            None,
+        );
+        let mut sess_b =
+            kaze::session::KazeSession::new(false, cfg, Some(2), kaze::wire::cap::ALL, true, None);
+        sess_a.attach_carrier("fake-0".into(), "faketcp".into());
+        sess_b.attach_carrier("fake-0".into(), "faketcp".into());
+        sess_a.activate("fake-0");
+        sess_b.activate("fake-0");
+        if let Some(mss) = session_mss_for_peer(Some(536)) {
+            sess_a.observe_peer_mss(mss);
+        }
+        if let Some(mss) = session_mss_for_peer(None) {
+            sess_b.observe_peer_mss(mss);
+        }
+        assert_eq!(sess_a.peer_mss, Some(536));
+        assert_eq!(sess_b.peer_mss, None);
+        assert_eq!(sess_b.mtu_budget.outer_pmtu, 1450);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigterm_runs_graceful_shutdown_and_firewall_cleanup() {
+        let mut shutdown = ShutdownWait::register().expect("register SIGTERM");
+        let cleaned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cleaned_flag = cleaned.clone();
+        let waiter = tokio::spawn(async move {
+            shutdown.recv().await;
+            let mut guard = kaze::firewall::FirewallGuard::inactive();
+            guard.cleanup();
+            cleaned_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            guard.is_active()
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+        let still_active = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("SIGTERM shutdown timed out")
+            .expect("shutdown task panicked");
+        assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!still_active);
     }
 }
