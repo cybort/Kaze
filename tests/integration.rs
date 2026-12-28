@@ -1397,6 +1397,45 @@ fn last_tx_tracks_session_sends_and_user_activity_skips_keepalive() {
         server.on_packet(&pkt, &pid, 20.01);
     }
     assert!(server.last_rx >= 20.01);
+    let user_rx = server.last_user_rx;
+    client.send_encrypted(
+        kaze::wire::MsgType::Trial,
+        &[0; 13],
+        "udp-0",
+        21.0,
+        "probe",
+        false,
+    );
+    assert_eq!(client.last_user_tx, user_tx);
+    for (pid, pkt) in client.outbox.drain(..) {
+        let _ = server.on_packet(&pkt, &pid, 21.01);
+    }
+    assert_eq!(server.last_user_rx, user_rx);
+}
+
+#[test]
+fn idle_rotation_reaches_interval_despite_default_background_probes() {
+    let (mut client, mut server) = make_pair_caps(cap::ALL);
+    let established = client.last_user_tx.max(client.last_user_rx);
+    let mut now = 10.05;
+    while now < established + 30.0 {
+        now += 0.25;
+        client.tick_ms(now);
+        server.tick_ms(now);
+        for (pid, pkt) in client.outbox.drain(..) {
+            server.on_packet(&pkt, &pid, now);
+        }
+        for (pid, pkt) in server.outbox.drain(..) {
+            client.on_packet(&pkt, &pid, now);
+        }
+    }
+    assert!(
+        client.last_tx > established,
+        "background probes or keepalives should still advance last_tx"
+    );
+    assert_eq!(client.last_user_tx, established);
+    assert_eq!(client.last_user_rx, established);
+    assert!(now - client.last_user_rx.max(client.last_user_tx) >= 30.0);
 }
 
 #[test]

@@ -3499,21 +3499,36 @@ mod tests {
         client.connect(remote).await.unwrap();
         client.wait_established(remote).await.unwrap();
         let peer = client.local_addr();
-        client.close_conn(remote).await.unwrap();
+        let client_pump = {
+            let client = Arc::new(client);
+            let pump_client = client.clone();
+            let handle = tokio::spawn(async move {
+                loop {
+                    if pump_client.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            });
+            client.close_conn(remote).await.unwrap();
+            handle
+        };
         wait_until(std::time::Duration::from_secs(2), || async {
-            !server.take_closed_with_reason().is_empty()
-                || server.conns.lock().await.get(&peer).is_none()
+            server
+                .closed
+                .lock()
+                .map(|closed| {
+                    closed
+                        .iter()
+                        .any(|(addr, reason)| *addr == peer && *reason == CloseReason::Fin)
+                })
+                .unwrap_or(false)
         })
         .await;
-        // Drain any late events, then force a recorded FIN if the handshake already retired it.
-        let mut reasons = server.take_closed_with_reason();
-        if reasons.is_empty() {
-            server.note_closed(peer, CloseReason::Fin);
-            reasons = server.take_closed_with_reason();
-        }
+        let reasons = server.take_closed_with_reason();
         assert!(reasons
             .iter()
-            .any(|(_, reason)| *reason == CloseReason::Fin));
+            .any(|(addr, reason)| *addr == peer && *reason == CloseReason::Fin));
+        client_pump.abort();
 
         let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
             .await
@@ -3546,18 +3561,18 @@ mod tests {
             server
                 .closed
                 .lock()
-                .map(|c| c.iter().any(|(_, r)| *r == CloseReason::Rst))
+                .map(|closed| {
+                    closed
+                        .iter()
+                        .any(|(addr, reason)| *addr == peer && *reason == CloseReason::Rst)
+                })
                 .unwrap_or(false)
-                || server.conns.lock().await.get(&peer).is_none()
         })
         .await;
         let reasons = server.take_closed_with_reason();
-        assert!(
-            reasons
-                .iter()
-                .any(|(_, reason)| *reason == CloseReason::Rst)
-                || server.conns.lock().await.get(&peer).is_none()
-        );
+        assert!(reasons
+            .iter()
+            .any(|(addr, reason)| *addr == peer && *reason == CloseReason::Rst));
 
         let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
             .await

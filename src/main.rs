@@ -897,16 +897,27 @@ struct PeerRoute {
     drain_on_close: bool,
     tx: mpsc::Sender<Vec<u8>>,
     worker: tokio::task::JoinHandle<()>,
+    generation: u64,
+    fin_clock: Option<tokio::sync::watch::Sender<Option<tokio::time::Instant>>>,
 }
 
 impl PeerRoute {
-    fn retire(self, reason: kaze::faketcp::CloseReason) {
-        let drain = self.drain_on_close && reason == kaze::faketcp::CloseReason::Fin;
-        if !drain {
-            self.worker.abort();
+    fn signal_fin_drain(&self) {
+        if let Some(clock) = &self.fin_clock {
+            let _ = clock.send(Some(tokio::time::Instant::now() + Duration::from_secs(30)));
         }
-        // Dropping `tx` lets a FIN fallback worker drain queued payloads.
-        let _ = self.tx;
+    }
+
+    fn retire(self, reason: kaze::faketcp::CloseReason) -> Option<(u64, tokio::task::AbortHandle)> {
+        let drain = self.drain_on_close && reason == kaze::faketcp::CloseReason::Fin;
+        if drain {
+            self.signal_fin_drain();
+            // Dropping `tx` lets a FIN fallback worker drain queued payloads.
+            Some((self.generation, self.worker.abort_handle()))
+        } else {
+            self.worker.abort();
+            None
+        }
     }
 }
 
@@ -919,34 +930,66 @@ async fn fallback_route(
 ) -> PeerRoute {
     let generation = ft.conn_generation(peer).await.unwrap_or(0);
     let (tx, rx) = mpsc::channel(64);
+    let (fin_tx, fin_rx) = tokio::sync::watch::channel(None);
     let worker = tokio::spawn(async move {
-        kaze::fallback::relay_faketcp(ft, peer, generation, first, dest, rx).await;
+        kaze::fallback::relay_faketcp(ft, peer, generation, first, dest, rx, fin_rx).await;
         let _ = done.send((peer, tokio::task::id())).await;
     });
     PeerRoute {
         tx,
         worker,
         drain_on_close: true,
+        generation,
+        fin_clock: Some(fin_tx),
     }
 }
 
 impl Drop for PeerRoute {
     fn drop(&mut self) {
         // Dropping the last sender lets fallback finish writing queued FIN data.
-        if !self.drain_on_close {
+        if self.drain_on_close {
+            self.signal_fin_drain();
+        } else {
             self.worker.abort();
+        }
+    }
+}
+
+fn cleanup_fin_drains(fin_drains: &mut HashMap<(SocketAddr, u64), tokio::task::AbortHandle>) {
+    fin_drains.retain(|_, handle| !handle.is_finished());
+}
+
+fn abort_fin_drains_for_peer(
+    fin_drains: &mut HashMap<(SocketAddr, u64), tokio::task::AbortHandle>,
+    peer: SocketAddr,
+) {
+    let keys: Vec<_> = fin_drains
+        .keys()
+        .copied()
+        .filter(|(addr, _)| *addr == peer)
+        .collect();
+    for key in keys {
+        if let Some(handle) = fin_drains.remove(&key) {
+            handle.abort();
         }
     }
 }
 
 fn retire_closed_routes(
     routes: &mut HashMap<SocketAddr, PeerRoute>,
+    fin_drains: &mut HashMap<(SocketAddr, u64), tokio::task::AbortHandle>,
     closed: Vec<(SocketAddr, kaze::faketcp::CloseReason)>,
 ) -> Vec<SocketAddr> {
+    cleanup_fin_drains(fin_drains);
     let mut peers = Vec::with_capacity(closed.len());
     for (peer, reason) in closed {
         if let Some(route) = routes.remove(&peer) {
-            route.retire(reason);
+            if let Some(entry) = route.retire(reason) {
+                fin_drains.insert((peer, entry.0), entry.1);
+            }
+        }
+        if reason != kaze::faketcp::CloseReason::Fin {
+            abort_fin_drains_for_peer(fin_drains, peer);
         }
         peers.push(peer);
     }
@@ -965,12 +1008,15 @@ async fn demux_server_faketcp(
     fake_camo: Arc<Mutex<HashMap<(String, SocketAddr), kaze::camouflage::CamouflagePath>>>,
 ) {
     let mut routes: HashMap<SocketAddr, PeerRoute> = HashMap::new();
+    let mut fin_drains: HashMap<(SocketAddr, u64), tokio::task::AbortHandle> = HashMap::new();
     let mut kaze_peers: HashMap<SocketAddr, ()> = HashMap::new();
     let mut hello_bufs: HashMap<SocketAddr, PendingHello> = HashMap::new();
     let (done_tx, mut done_rx) = mpsc::channel::<(SocketAddr, tokio::task::Id)>(64);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     loop {
-        for closed in retire_closed_routes(&mut routes, ft.take_closed_with_reason()) {
+        for closed in
+            retire_closed_routes(&mut routes, &mut fin_drains, ft.take_closed_with_reason())
+        {
             kaze_peers.remove(&closed);
             hello_bufs.remove(&closed);
             fake_camo.lock().await.remove(&(pid.clone(), closed));
@@ -1003,7 +1049,11 @@ async fn demux_server_faketcp(
                 continue;
             }
             _ = ft.wait_closed() => {
-                for peer in retire_closed_routes(&mut routes, ft.take_closed_with_reason()) {
+                for peer in retire_closed_routes(
+                    &mut routes,
+                    &mut fin_drains,
+                    ft.take_closed_with_reason(),
+                ) {
                     kaze_peers.remove(&peer);
                     hello_bufs.remove(&peer);
                     fake_camo.lock().await.remove(&(pid.clone(), peer));
@@ -1015,7 +1065,9 @@ async fn demux_server_faketcp(
         let Ok((peer, pkt)) = incoming else { break };
         // A new SYN may have retired an old route during recv_frame.
         // A FIN accompanying this payload is deferred until the next receive.
-        for closed in retire_closed_routes(&mut routes, ft.take_closed_with_reason()) {
+        for closed in
+            retire_closed_routes(&mut routes, &mut fin_drains, ft.take_closed_with_reason())
+        {
             kaze_peers.remove(&closed);
             hello_bufs.remove(&closed);
             fake_camo.lock().await.remove(&(pid.clone(), closed));
@@ -1056,6 +1108,9 @@ async fn demux_server_faketcp(
         }
         if kaze_peers.contains_key(&peer) {
             if tx.send((pid.clone(), peer, pkt)).await.is_err() {
+                for handle in fin_drains.values() {
+                    handle.abort();
+                }
                 return;
             }
             continue;
@@ -1077,6 +1132,9 @@ async fn demux_server_faketcp(
             pkt,
         )
         .await;
+    }
+    for handle in fin_drains.values() {
+        handle.abort();
     }
 }
 
@@ -1226,6 +1284,8 @@ async fn classify_faketcp_peer(
                         drain_on_close: false,
                         tx: route_tx,
                         worker,
+                        generation: 0,
+                        fin_clock: None,
                     },
                 );
                 return;
@@ -1352,6 +1412,26 @@ fn resolve_idle_rotate_secs(cli: Option<u64>, env_val: Option<&str>) -> Result<u
         );
     }
     Ok(value)
+}
+
+fn idle_rotate_path_due(
+    now: f64,
+    last_user_rx: f64,
+    last_user_tx: f64,
+    last_rotated: Option<f64>,
+    idle_rotate_secs: u64,
+    backoff_until: Option<f64>,
+) -> bool {
+    if now - last_user_rx.max(last_user_tx) < idle_rotate_secs as f64 {
+        return false;
+    }
+    if last_rotated.is_some_and(|rotated| now - rotated < idle_rotate_secs as f64) {
+        return false;
+    }
+    if backoff_until.is_some_and(|until| now < until) {
+        return false;
+    }
+    true
 }
 
 fn idle_rotate_backoff_secs(idle_rotate_secs: u64, failures: u32) -> u64 {
@@ -3015,6 +3095,7 @@ async fn run_client(
         idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (idle_tx, mut idle_rx) = mpsc::channel::<DnsFakeMsg>(16);
         let mut idle_backoff: HashMap<String, (f64, u32)> = HashMap::new();
+        let mut idle_last_rotated: HashMap<String, f64> = HashMap::new();
 
         loop {
             if bench {
@@ -3250,6 +3331,7 @@ async fn run_client(
                             .await;
                             idle_backoff.remove(&pid);
                             let now = mono_secs(origin);
+                            idle_last_rotated.insert(pid.clone(), now);
                             session.send_encrypted(
                                 MsgType::Keepalive,
                                 &[],
@@ -3275,19 +3357,19 @@ async fn run_client(
                 }
                 _ = idle_tick.tick(), if idle_enabled && idle_worker.is_none() && dns_worker.is_none() => {
                     let now = mono_secs(origin);
-                    if session.handshake_complete
-                        && pending_plain.is_empty()
-                        && now - session.last_user_rx.max(session.last_user_tx)
-                            >= idle_rotate_secs as f64
-                    {
+                    if session.handshake_complete && pending_plain.is_empty() {
                         let candidate = fake_remotes.iter().find_map(|(pid, remote)| {
                             if !pid.starts_with("fake-") {
                                 return None;
                             }
-                            if idle_backoff
-                                .get(pid)
-                                .is_some_and(|(until, _)| now < *until)
-                            {
+                            if !idle_rotate_path_due(
+                                now,
+                                session.last_user_rx,
+                                session.last_user_tx,
+                                idle_last_rotated.get(pid).copied(),
+                                idle_rotate_secs,
+                                idle_backoff.get(pid).map(|(until, _)| *until),
+                            ) {
                                 return None;
                             }
                             Some((pid.clone(), *remote))
@@ -4484,6 +4566,17 @@ mod cli_tests {
         assert_eq!(idle_rotate_backoff_secs(30, 0), 60);
         assert_eq!(idle_rotate_backoff_secs(30, 1), 120);
         assert_eq!(idle_rotate_backoff_secs(30, 20), 1800);
+        assert!(idle_rotate_path_due(40.0, 10.0, 10.0, None, 30, None));
+        assert!(!idle_rotate_path_due(
+            40.0,
+            10.0,
+            10.0,
+            Some(20.0),
+            30,
+            None
+        ));
+        assert!(idle_rotate_path_due(50.0, 10.0, 10.0, Some(20.0), 30, None));
+        assert!(!idle_rotate_path_due(25.0, 10.0, 10.0, None, 30, None));
         match parse_client(&["--idle-rotate-secs", "45"]) {
             Command::Client {
                 idle_rotate_secs, ..

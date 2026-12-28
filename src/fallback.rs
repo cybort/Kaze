@@ -76,12 +76,16 @@ pub async fn relay_faketcp(
     first: Vec<u8>,
     dest: String,
     inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    fin_clock: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
 ) {
     let Ok(_permit) = slots().try_acquire_owned() else {
         return;
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    let _ = splice_faketcp_inner(ft, peer, generation, first, dest, inbound, deadline).await;
+    let _ = splice_faketcp_inner(
+        ft, peer, generation, first, dest, inbound, deadline, fin_clock,
+    )
+    .await;
 }
 
 pub async fn splice_faketcp(
@@ -94,8 +98,18 @@ pub async fn splice_faketcp(
 ) -> Result<(), String> {
     let idle = std::time::Duration::from_secs(30);
     let deadline = tokio::time::Instant::now() + idle;
-    let result =
-        splice_faketcp_inner(ft.clone(), peer, generation, first, dest, inbound, deadline).await;
+    let (_tx, fin_clock) = tokio::sync::watch::channel(None);
+    let result = splice_faketcp_inner(
+        ft.clone(),
+        peer,
+        generation,
+        first,
+        dest,
+        inbound,
+        deadline,
+        fin_clock,
+    )
+    .await;
     let _ = ft.close_conn(peer).await;
     result
 }
@@ -108,6 +122,7 @@ async fn splice_faketcp_inner(
     dest: String,
     mut inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
     deadline: tokio::time::Instant,
+    fin_clock: tokio::sync::watch::Receiver<Option<tokio::time::Instant>>,
 ) -> Result<(), String> {
     let mut outbound = tokio::time::timeout_at(deadline, connect_fallback_tcp(&dest))
         .await
@@ -117,22 +132,30 @@ async fn splice_faketcp_inner(
         .map_err(|_| "fallback write timed out".to_string())?
         .map_err(|e| format!("fallback write: {e}"))?;
     let idle = std::time::Duration::from_secs(30);
-    let mut drain_deadline: Option<tokio::time::Instant> = None;
-    let mut inbound_open = true;
     let mut buf = vec![0u8; 1400];
     loop {
-        if drain_deadline.is_some_and(|until| tokio::time::Instant::now() >= until) {
+        let fin_deadline = *fin_clock.borrow();
+        if fin_deadline.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            break;
+        }
+        let write_budget = match fin_deadline {
+            Some(until) => until
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(idle),
+            None => idle,
+        };
+        if write_budget.is_zero() {
             break;
         }
         tokio::select! {
             biased;
-            frame = tokio::time::timeout(idle, inbound.recv()), if inbound_open => {
+            frame = tokio::time::timeout(write_budget, inbound.recv()) => {
                 match frame {
                     Ok(Some(pkt)) => {
                         if pkt.len() > 16384 {
                             break;
                         }
-                        if tokio::time::timeout(idle, outbound.write_all(&pkt))
+                        if tokio::time::timeout(write_budget, outbound.write_all(&pkt))
                             .await
                             .ok()
                             .and_then(|r| r.ok())
@@ -142,14 +165,10 @@ async fn splice_faketcp_inner(
                         }
                     }
                     Ok(None) => {
-                        inbound_open = false;
-                        drain_deadline = Some(
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-                        );
-                        // Half-close the backend so a FIN drain can observe EOF
-                        // while remaining backend bytes still flow back until the
-                        // absolute 30 s deadline.
+                        // Queued FIN payloads are drained. Backend replies cannot
+                        // be delivered after fake-TCP leaves Established.
                         let _ = outbound.shutdown().await;
+                        break;
                     }
                     Err(_) => break,
                 }

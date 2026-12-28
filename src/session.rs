@@ -121,6 +121,20 @@ struct BindingState {
     last_sent: f64,
 }
 
+fn counts_as_user_activity(msg_type: MsgType, category: &str) -> bool {
+    if matches!(category, "keepalive" | "probe") {
+        return false;
+    }
+    !matches!(
+        msg_type,
+        MsgType::Keepalive
+            | MsgType::Trial
+            | MsgType::TrialAck
+            | MsgType::SizeProbe
+            | MsgType::SizeProbeAck
+    )
+}
+
 pub struct KazeSession {
     pub(crate) stripes: crate::stripe::Stripes,
     pub is_client: bool,
@@ -805,7 +819,7 @@ impl KazeSession {
             .record_send(path_id, wire_len, &mut self.metrics);
         self.metrics.wire_bytes_sent += wire_len as u64;
         self.last_tx = now;
-        if category != "keepalive" {
+        if counts_as_user_activity(msg_type, category) {
             self.last_user_tx = now;
         }
         match category {
@@ -1328,7 +1342,7 @@ impl KazeSession {
             return Err("data before handshake complete");
         }
         self.last_rx = now;
-        if h.msg_type != MsgType::Keepalive {
+        if counts_as_user_activity(h.msg_type, "") {
             self.last_user_rx = now;
         }
         if h.epoch == self.epoch {
