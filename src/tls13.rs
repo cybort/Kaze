@@ -270,7 +270,7 @@ fn open_record(
     Ok(plain.to_vec())
 }
 
-async fn read_record(tcp: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+async fn read_record<S: AsyncReadExt + Unpin>(tcp: &mut S) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 5];
     tcp.read_exact(&mut hdr).await?;
     let n = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
@@ -283,6 +283,100 @@ async fn read_record(tcp: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
     let mut body = vec![0u8; n];
     tcp.read_exact(&mut body).await?;
     Ok((hdr[0], body))
+}
+
+/// Post-handshake TLS 1.3 application-data codec used by fake-TCP camouflage.
+pub struct TlsAppSession {
+    read_key: LessSafeKey,
+    write_key: LessSafeKey,
+    read_iv: [u8; 12],
+    write_iv: [u8; 12],
+    read_seq: u64,
+    write_seq: u64,
+    buf: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl TlsAppSession {
+    fn new(
+        read_key: LessSafeKey,
+        write_key: LessSafeKey,
+        read_iv: [u8; 12],
+        write_iv: [u8; 12],
+    ) -> Self {
+        Self {
+            read_key,
+            write_key,
+            read_iv,
+            write_iv,
+            read_seq: 0,
+            write_seq: 0,
+            buf: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn seal_frame(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(payload);
+        let rec = seal_record(
+            &self.write_key,
+            &self.write_iv,
+            self.write_seq,
+            0x17,
+            &frame,
+        )?;
+        self.write_seq += 1;
+        Ok(rec)
+    }
+
+    pub fn push_wire(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+    }
+
+    pub fn pop_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            if self.buf.len() >= 2 {
+                let n = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+                if self.buf.len() >= 2 + n {
+                    let pkt = self.buf[2..2 + n].to_vec();
+                    self.buf.drain(..2 + n);
+                    return Ok(Some(pkt));
+                }
+            }
+            if self.pending.len() < 5 {
+                return Ok(None);
+            }
+            let n = u16::from_be_bytes([self.pending[3], self.pending[4]]) as usize;
+            if n > 18432 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record too large",
+                ));
+            }
+            if self.pending.len() < 5 + n {
+                return Ok(None);
+            }
+            let typ = self.pending[0];
+            let body = self.pending[5..5 + n].to_vec();
+            self.pending.drain(..5 + n);
+            if typ == 0x14 {
+                continue;
+            }
+            if typ != 0x17 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected app data",
+                ));
+            }
+            let plain = open_record(&self.read_key, &self.read_iv, self.read_seq, 0x17, &body)?;
+            self.read_seq += 1;
+            if plain.last() == Some(&0x17) {
+                self.buf.extend_from_slice(&plain[..plain.len() - 1]);
+            }
+        }
+    }
 }
 
 pub async fn read_client_hello(tcp: &mut TcpStream) -> io::Result<(Vec<u8>, ClientHello)> {
@@ -652,11 +746,30 @@ fn verify_certificate_verify(cert: &[u8], transcript: &[u8], msg: &[u8]) -> Resu
 }
 
 pub async fn server_handshake(
-    mut tcp: TcpStream,
-    _hello_record: &[u8],
+    tcp: TcpStream,
+    hello_record: &[u8],
     hello: &ClientHello,
     identity: &Identity,
 ) -> Result<TlsStream, String> {
+    let (tcp, app) = server_handshake_io(tcp, hello_record, hello, identity).await?;
+    Ok(TlsStream {
+        tcp,
+        read_key: app.read_key,
+        write_key: app.write_key,
+        read_iv: app.read_iv,
+        write_iv: app.write_iv,
+        read_seq: 0,
+        write_seq: 0,
+        buf: Vec::new(),
+    })
+}
+
+pub async fn server_handshake_io<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    mut tcp: S,
+    _hello_record: &[u8],
+    hello: &ClientHello,
+    identity: &Identity,
+) -> Result<(S, TlsAppSession), String> {
     let client_share = hello
         .key_shares
         .iter()
@@ -728,16 +841,10 @@ pub async fn server_handshake(
     let s_ap = derive_secret(&master, "s ap traffic", &transcript);
     let (write_key, write_iv) = traffic_keys(&s_ap);
     let (read_key, read_iv) = traffic_keys(&c_ap);
-    Ok(TlsStream {
+    Ok((
         tcp,
-        read_key,
-        write_key,
-        read_iv,
-        write_iv,
-        read_seq: 0,
-        write_seq: 0,
-        buf: Vec::new(),
-    })
+        TlsAppSession::new(read_key, write_key, read_iv, write_iv),
+    ))
 }
 
 pub async fn client_handshake(
@@ -750,12 +857,32 @@ pub async fn client_handshake(
 }
 
 pub async fn client_handshake_with_profile(
-    mut tcp: TcpStream,
+    tcp: TcpStream,
     psk: &[u8],
     server_name: &str,
     ca: Option<&std::path::Path>,
     profile: &dyn HandshakeProfile,
 ) -> Result<TlsStream, String> {
+    let (tcp, app) = client_handshake_with_profile_io(tcp, psk, server_name, ca, profile).await?;
+    Ok(TlsStream {
+        tcp,
+        read_key: app.read_key,
+        write_key: app.write_key,
+        read_iv: app.read_iv,
+        write_iv: app.write_iv,
+        read_seq: 0,
+        write_seq: 0,
+        buf: Vec::new(),
+    })
+}
+
+pub async fn client_handshake_with_profile_io<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    mut tcp: S,
+    psk: &[u8],
+    server_name: &str,
+    ca: Option<&std::path::Path>,
+    profile: &dyn HandshakeProfile,
+) -> Result<(S, TlsAppSession), String> {
     let keys = HelloKeys::generate()?;
     let hello = profile.build_tcp_hello(psk, server_name, &keys);
     let mut rec = vec![0x16, 0x03, 0x01];
@@ -849,16 +976,10 @@ pub async fn client_handshake_with_profile(
         "[kaze] TLS group X25519MLKEM768 1-RTT profile={}",
         profile.name()
     );
-    Ok(TlsStream {
+    Ok((
         tcp,
-        read_key,
-        write_key,
-        read_iv,
-        write_iv,
-        read_seq: 0,
-        write_seq: 0,
-        buf: Vec::new(),
-    })
+        TlsAppSession::new(read_key, write_key, read_iv, write_iv),
+    ))
 }
 
 pub fn peek_is_kaze(psk: &[u8], hello: &ClientHello) -> bool {

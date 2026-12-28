@@ -280,7 +280,7 @@ impl KazeSession {
             priv_key,
             local_pub,
             cipher: None,
-            window: ReplayWindow::new(1024),
+            window: ReplayWindow::new(crate::crypto::SESSION_REPLAY_WINDOW),
             tx_pkt_num: 1,
             hello: None,
             response: None,
@@ -420,6 +420,11 @@ impl KazeSession {
             self.cfg.mtu.pad_reserve_bytes,
             self.cfg.mtu.obfs_reserve_bytes,
         ) {
+            if kind == "faketcp" && self.cfg.mtu.faketcp_tls_camouflage {
+                if let Ok(adjusted) = b.clone().with_tls_reserve(29) {
+                    b = adjusted;
+                }
+            }
             if let Some(mss) = self.peer_mss {
                 b.apply_peer_mss(mss);
             }
@@ -808,7 +813,10 @@ impl KazeSession {
         if let Some(old_cipher) = self.cipher.take() {
             self.draining = Some(DrainingState {
                 cipher: old_cipher,
-                window: std::mem::replace(&mut self.window, ReplayWindow::new(1024)),
+                window: std::mem::replace(
+                    &mut self.window,
+                    ReplayWindow::new(crate::crypto::SESSION_REPLAY_WINDOW),
+                ),
                 expires_at: now + self.cfg.carrier.drain_ms / 1000.0,
                 paths: old_paths,
             });

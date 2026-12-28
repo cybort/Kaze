@@ -75,6 +75,10 @@ Linux 客户端支持通过透明代理自动截流并经 `DIAL<host:port>` 交�
 
 服务端可用 `--outbound-ip 192.0.2.10` 为固定转发和 DIAL 的目标 TCP 连接指定本机源地址，请换成实际地址。绑定失败或目标地址族不匹配时连接失败。此选项不指定网卡索引，不改变 DNS、TUN 和隧道监听地址，具体出口由系统路由决定。
 
+客户端 `--server` / `--tls-server` 可以省略端口：`example.com`、`1.2.3.4`、`[2001:db8::1]` 默认连 443；显式 `host:port` 与端口段解析保持不变。主机名远端默认每 60 秒重新解析（`--dns-refresh-secs` / `KAZE_DNS_REFRESH_SECS`，`0` 关闭）。若新结果仍包含当前 IP 则不切换；解析失败只记日志并保留现有对端。解析结果不再包含当前 IP 时，客户端在不拆除会话的前提下更新 UDP 对端或重建 fake-TCP 路径。
+
+`--outbound-interface <iface>`（或 `KAZE_OUTBOUND_INTERFACE`）把出站 UDP、TCP/TLS、用户态/原始 fake-TCP 以及 fallback 出站套接字绑到指定网卡。Linux 使用 `SO_BINDTODEVICE`（通常需要 `CAP_NET_RAW`），macOS/BSD 使用 `IP_BOUND_IF` / `IPV6_BOUND_IF`，Windows 使用接口索引或友好名配合 `IP_UNICAST_IF` / `IPV6_UNICAST_IF`。接口不存在、权限不足，或与 `--outbound-ip` 地址不属于同一接口时，进程会给出明确错误并退出。
+
 ### 条带纠错和多端口
 
 以下扩展需要两端使用含此更新的 Rust 构建。v2.0.0 与 Python 对端通过能力协商沿用原来的流传输。
@@ -185,6 +189,8 @@ let profile = registry.resolve("my-browser")?;
 - **自动防火墙（`--auto-firewall` / `--no-auto-firewall` / `KAZE_AUTO_FIREWALL`）**：在原始套接字 / WinDivert 的 raw fake-TCP 模式下**默认开启**（Linux 优先 `nftables`、回退 `iptables`/`ip6tables`，Windows 使用按 `localip`/`remoteip`/`remoteport` 收窄的 `netsh advfirewall`），幂等插入并在 Ctrl-C 或 Unix `SIGTERM` 退出时自动清理。macOS 上 fake-TCP 目前走用户态 UDP 承载，不运行 raw fake-TCP，CLI 也不会安装自动防火墙；`src/firewall.rs` 中的 `pf` 后端保留给直接调用或后续接入。用户态测试模式（`KAZE_FAKETCP_USERSPACE=1`）或非 fake-TCP 模式不会安装防火墙规则。无权限或缺少命令时仅输出警告与等效手动规则，不会崩溃。
 - **被动 MSS 学习与黑洞钳制**：握手阶段从对端 `SYN`/`SYN-ACK` 解析并钳制 peer MSS，直接接入 `MtuBudget` 上界。连续 MTU 黑洞触发时，先把 peer MSS 加上 IP 头与 TCP 头得到外层包长，再与 `1200` 字节外层 PMTU 比较，取二者较小值作为钳制后的外层 PMTU。
 - Linux 在具备 `CAP_NET_RAW` 时走原始套接字；Windows 在存在 `WinDivert.dll` 时按端口收窄 WinDivert 过滤并重注入非匹配报文，避免影响本机其他 TCP 连接。macOS 当前使用用户态 UDP 承载 fake-TCP 报文。无上述权限时可用 `KAZE_FAKETCP_USERSPACE=1` 在本机用 UDP 承载同样的 IP/TCP 报文，便于测试。服务端与客户端都接受真实线路上的端口段。
+- **TLS 记录伪装（`--faketcp-camouflage none|tls` / `KAZE_FAKETCP_CAMOUFLAGE`，默认 `none`）**：`none` 与现有对端完全兼容，fake-TCP 载荷仍是明文 Kaze 帧。`tls` 在 fake-TCP 握手之后复用 `--profile` 外形完成 TLS 1.3 握手，随后把每个 Kaze 帧封进 `0x17 0x03 0x03 <len>` Application Data 记录，线路上看不到明文 `KZ` 与会话头。服务端需要 `--cert`/`--key`，客户端需要 `--ca`。`MtuBudget` 仍按 TCP 头计算 peer MSS，并额外预留 29 字节 TLS 记录与长度前缀开销。
+- **主动探测回落**：fake-TCP 服务端配置 `--fallback` 后，未通过 Kaze 认证的探测（HTTP 请求、普通 TLS ClientHello、认证失败载荷）会透明转到 fallback 目标，而不是静默丢弃或回 Kaze 错误。已认证会话不受影响。回落并发受 32 路上限、30 秒空闲超时和 16 KiB 缓冲限制，并在 FIN/RST/关闭时清理。
 
 ### Linux TUN
 

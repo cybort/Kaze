@@ -192,6 +192,7 @@ pub fn allocate_ephemeral_port(local: SocketAddr) -> Result<(SocketAddr, socket2
     };
     let guard = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
         .map_err(|e| format!("allocate ephemeral fake-tcp TCP socket on {local}: {e}"))?;
+    crate::iface::bind_socket(&guard, local.is_ipv6())?;
     guard
         .bind(&local.into())
         .map_err(|e| format!("allocate ephemeral fake-tcp port on {local}: {e}"))?;
@@ -746,7 +747,7 @@ impl FakeTcp {
             (Wire::Raw(raw), effective_local, true)
         } else {
             let sock = Arc::new(
-                UdpSocket::bind(local)
+                crate::iface::bind_udp_socket(local)
                     .await
                     .map_err(|e| format!("faketcp bind {local}: {e}"))?,
             );
@@ -1479,6 +1480,10 @@ impl RawIo {
                     unsafe { libc::close(fd) };
                     return Err("enable IPV6_RECVPKTINFO on raw socket".into());
                 }
+            }
+            if let Err(e) = crate::iface::bind_raw_fd(fd, ipv6) {
+                unsafe { libc::close(fd) };
+                return Err(e);
             }
             Ok(Self {
                 fd,

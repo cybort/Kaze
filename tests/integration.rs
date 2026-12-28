@@ -1240,3 +1240,23 @@ fn faketcp_peer_mss_and_blackhole_clamp_update_session_mtu_budget() {
     sess.observe_peer_mss(1100);
     assert_eq!(sess.mtu_budget.outer_pmtu, 1140);
 }
+
+#[test]
+fn faketcp_tls_camouflage_mtu_reserves_record_overhead() {
+    let mut cfg = KazeConfig::new(vec![0x33u8; 32]).unwrap();
+    cfg.carrier.allow_faketcp = true;
+    cfg.mtu.faketcp_tls_camouflage = true;
+    let mut sess = KazeSession::new(true, cfg, Some(0x9999), cap::ALL, true, None);
+    sess.attach_carrier("fake-0".into(), "faketcp".into());
+    sess.activate("fake-0");
+    assert_eq!(sess.mtu_budget.tls_reserve, 29);
+    let plain = {
+        let mut cfg = KazeConfig::new(vec![0x33u8; 32]).unwrap();
+        cfg.carrier.allow_faketcp = true;
+        let mut s = KazeSession::new(true, cfg, Some(0x9999), cap::ALL, true, None);
+        s.attach_carrier("fake-0".into(), "faketcp".into());
+        s.activate("fake-0");
+        s.mtu_budget.max_inner_payload_bytes()
+    };
+    assert_eq!(plain - sess.mtu_budget.max_inner_payload_bytes(), 29);
+}
