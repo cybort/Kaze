@@ -4,7 +4,7 @@ use kaze::ports;
 use kaze::quic;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::net::{Shutdown, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -176,7 +176,7 @@ async fn prepare_fake_replacement(
     ft: Arc<kaze::faketcp::FakeTcp>,
     next: SocketAddr,
     camouflage: kaze::camouflage::FakeTcpCamouflage,
-    hello: Option<&[u8]>,
+    transcript: Option<(&[u8], &[u8])>,
     psk: &[u8],
     server_name: &str,
     ca: Option<&std::path::Path>,
@@ -185,22 +185,23 @@ async fn prepare_fake_replacement(
     ft.connect(next).await?;
     ft.wait_established(next).await?;
     if !camouflage.enabled() {
-        let hello = hello.ok_or("missing handshake init for path refresh")?;
-        ft.send_frame(next, hello).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let (hello, expected) =
+            transcript.ok_or("missing handshake transcript for path refresh")?;
+        let mut retry = tokio::time::interval(Duration::from_millis(250));
+        retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let deadline = tokio::time::sleep(Duration::from_secs(10));
+        tokio::pin!(deadline);
         loop {
-            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if left.is_zero() {
-                return Err("path refresh handshake timeout".into());
-            }
-            let (_, pkt) = tokio::time::timeout(left, ft.recv_frame())
-                .await
-                .map_err(|_| "path refresh handshake timeout".to_string())??;
-            if SessionHeader::unpack(&pkt)
-                .ok()
-                .is_some_and(|h| h.msg_type == MsgType::HandshakeResp)
-            {
-                return Ok((None, Vec::new()));
+            tokio::select! {
+                _ = &mut deadline => return Err("path refresh handshake timeout".into()),
+                _ = retry.tick() => ft.send_frame(next, hello).await?,
+                received = ft.recv_frame() => {
+                    let (peer, pkt) = received?;
+                    // Compare the entire previously authenticated transcript, including the MAC.
+                    if peer == next && kaze::crypto::constant_time_eq(&pkt, expected) {
+                        return Ok((None, Vec::new()));
+                    }
+                }
             }
         }
     }
@@ -748,14 +749,36 @@ struct PendingHello {
 }
 
 struct PeerRoute {
+    drain_on_close: bool,
     tx: mpsc::Sender<Vec<u8>>,
     worker: tokio::task::JoinHandle<()>,
 }
 
+fn fallback_route(
+    ft: Arc<kaze::faketcp::FakeTcp>,
+    peer: SocketAddr,
+    first: Vec<u8>,
+    dest: String,
+    done: mpsc::Sender<(SocketAddr, tokio::task::Id)>,
+) -> PeerRoute {
+    let (tx, rx) = mpsc::channel(64);
+    let worker = tokio::spawn(async move {
+        kaze::fallback::relay_faketcp(ft, peer, first, dest, rx).await;
+        let _ = done.send((peer, tokio::task::id())).await;
+    });
+    PeerRoute {
+        tx,
+        worker,
+        drain_on_close: true,
+    }
+}
+
 impl Drop for PeerRoute {
     fn drop(&mut self) {
-        // A relay for an earlier incarnation must not close a reconnected peer.
-        self.worker.abort();
+        // Dropping the last sender lets fallback finish writing queued FIN data.
+        if !self.drain_on_close {
+            self.worker.abort();
+        }
     }
 }
 
@@ -800,7 +823,9 @@ async fn demux_server_faketcp(
                     if !routes.get(&peer).is_some_and(|route| route.worker.id() == worker) {
                         continue;
                     }
-                    routes.remove(&peer);
+                    if routes.remove(&peer).is_some_and(|route| route.drain_on_close) {
+                        let _ = ft.close_conn(peer).await;
+                    }
                     kaze_peers.remove(&peer);
                     hello_bufs.remove(&peer);
                     fake_camo.lock().await.remove(&(pid.clone(), peer));
@@ -819,6 +844,14 @@ async fn demux_server_faketcp(
             frame = ft.recv_frame() => frame,
         };
         let Ok((peer, pkt)) = incoming else { break };
+        // A new SYN may have retired an old route during recv_frame.
+        // A FIN accompanying this payload is deferred until the next receive.
+        for closed in ft.take_closed() {
+            routes.remove(&closed);
+            kaze_peers.remove(&closed);
+            hello_bufs.remove(&closed);
+            fake_camo.lock().await.remove(&(pid.clone(), closed));
+        }
         if let Some(route) = routes.get(&peer) {
             match route.tx.try_send(pkt) {
                 Ok(()) => {}
@@ -851,23 +884,11 @@ async fn demux_server_faketcp(
                     .await;
                 }
             }
-            for closed in ft.take_closed() {
-                routes.remove(&closed);
-                kaze_peers.remove(&closed);
-                hello_bufs.remove(&closed);
-                fake_camo.lock().await.remove(&(pid.clone(), closed));
-            }
             continue;
         }
         if kaze_peers.contains_key(&peer) {
             if tx.send((pid.clone(), peer, pkt)).await.is_err() {
                 return;
-            }
-            for closed in ft.take_closed() {
-                routes.remove(&closed);
-                kaze_peers.remove(&closed);
-                hello_bufs.remove(&closed);
-                fake_camo.lock().await.remove(&(pid.clone(), closed));
             }
             continue;
         }
@@ -888,12 +909,6 @@ async fn demux_server_faketcp(
             pkt,
         )
         .await;
-        for closed in ft.take_closed() {
-            routes.remove(&closed);
-            kaze_peers.remove(&closed);
-            hello_bufs.remove(&closed);
-            fake_camo.lock().await.remove(&(pid.clone(), closed));
-        }
     }
 }
 
@@ -1040,6 +1055,7 @@ async fn classify_faketcp_peer(
                 routes.insert(
                     peer,
                     PeerRoute {
+                        drain_on_close: false,
                         tx: route_tx,
                         worker,
                     },
@@ -1048,15 +1064,9 @@ async fn classify_faketcp_peer(
             }
         }
         if let Some(dest) = fallback {
-            let (route_tx, route_rx) = mpsc::channel(64);
-            let worker =
-                kaze::fallback::spawn_faketcp(ft.clone(), peer, first, dest.to_string(), route_rx);
             routes.insert(
                 peer,
-                PeerRoute {
-                    tx: route_tx,
-                    worker,
-                },
+                fallback_route(ft.clone(), peer, first, dest.to_string(), done_tx.clone()),
             );
         } else {
             let _ = ft.close_conn(peer).await;
@@ -1075,15 +1085,9 @@ async fn classify_faketcp_peer(
         return;
     }
     if let Some(dest) = fallback {
-        let (route_tx, route_rx) = mpsc::channel(64);
-        let worker =
-            kaze::fallback::spawn_faketcp(ft.clone(), peer, pkt, dest.to_string(), route_rx);
         routes.insert(
             peer,
-            PeerRoute {
-                tx: route_tx,
-                worker,
-            },
+            fallback_route(ft.clone(), peer, pkt, dest.to_string(), done_tx.clone()),
         );
     }
 }
@@ -1221,7 +1225,7 @@ enum StreamEvent {
     Read(u32, Vec<u8>, tokio::sync::OwnedSemaphorePermit),
     Data(u32, Vec<u8>),
     Closed(u32),
-    Abort(u32, std::net::TcpStream),
+    Abort(u32, BridgeTasks),
 }
 
 mod dispatch;
@@ -1268,12 +1272,24 @@ fn socks_reply(status: u8) -> Vec<u8> {
     vec![5, status, 0, 1, 0, 0, 0, 0, 0, 0]
 }
 
+struct BridgeTasks {
+    reader: tokio::task::AbortHandle,
+    writer: tokio::task::AbortHandle,
+}
+
+impl BridgeTasks {
+    fn abort(self) {
+        self.reader.abort();
+        self.writer.abort();
+    }
+}
+
 struct ActiveStream {
     decoder: StreamFrameDecoder,
     opened: bool,
     strip_dial_reply: bool,
     tx_to_tcp: Option<mpsc::Sender<Vec<u8>>>,
-    abort_tcp: Option<std::net::TcpStream>,
+    abort_tcp: Option<BridgeTasks>,
 }
 
 fn abort_failed_streams(session: &KazeSession, streams: &mut HashMap<u32, ActiveStream>) {
@@ -1288,7 +1304,7 @@ fn abort_failed_streams(session: &KazeSession, streams: &mut HashMap<u32, Active
 
 fn abort_local_tcp(entry: &mut ActiveStream) {
     if let Some(sock) = entry.abort_tcp.take() {
-        let _ = sock.shutdown(Shutdown::Both);
+        sock.abort();
     }
     entry.tx_to_tcp.take();
 }
@@ -1298,22 +1314,11 @@ fn spawn_tcp_bridge(
     tcp: TcpStream,
     mut rx_from_tunnel: mpsc::Receiver<Vec<u8>>,
     tx_to_tunnel: mpsc::Sender<StreamEvent>,
-) -> Option<std::net::TcpStream> {
+) -> BridgeTasks {
     let _ = tcp.set_nodelay(true);
-    let (tcp, abort) = match tcp.into_std() {
-        Ok(std_tcp) => {
-            let _ = std_tcp.set_nonblocking(true);
-            let abort = std_tcp.try_clone().ok();
-            match TcpStream::from_std(std_tcp) {
-                Ok(tcp) => (tcp, abort),
-                Err(_) => return None,
-            }
-        }
-        Err(_) => return None,
-    };
     let (mut rd, mut wr) = tcp.into_split();
 
-    tokio::spawn(async move {
+    let writer = tokio::spawn(async move {
         while let Some(chunk) = rx_from_tunnel.recv().await {
             if chunk.is_empty() {
                 let _ = wr.shutdown().await;
@@ -1328,7 +1333,7 @@ fn spawn_tcp_bridge(
         }
     });
 
-    tokio::spawn(async move {
+    let reader = tokio::spawn(async move {
         // Keep one bulk reader from filling the shared event channel.
         // Credits follow data through dispatch, until admission or cancellation.
         let credits = Arc::new(tokio::sync::Semaphore::new(16));
@@ -1354,7 +1359,10 @@ fn spawn_tcp_bridge(
             }
         }
     });
-    abort
+    BridgeTasks {
+        reader: reader.abort_handle(),
+        writer: writer.abort_handle(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1702,7 +1710,7 @@ async fn run_server(
                     if !sessions.contains_key(&sid) && h.msg_type==MsgType::HandshakeInit {
                         if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,pkt){continue;}
                         let (ev_tx, ev_rx)=mpsc::channel(256);
-                        let sess=KazeSession::new(false,cfg.clone(),Some(sid),cap::ALL,true,None);
+                        let sess=KazeSession::try_new(false,cfg.clone(),Some(sid),cap::ALL,true,None)?;
                         sessions.insert(sid, ServerSessionState {
                             session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                             path_addrs: HashMap::new(),
@@ -1714,6 +1722,14 @@ async fn run_server(
                         });
                     }
                     if let Some(st)=sessions.get_mut(&sid){
+                        if h.msg_type == MsgType::HandshakeInit && st.session.handshake_complete {
+                            if !cfg.mtu.faketcp_tls_camouflage {
+                                if let (Some(ft), Some(reply)) = (server_fakes.get(&fake_id), st.session.path_refresh_response(pkt, now)) {
+                                    let _ = ft.send_frame(peer, reply).await;
+                                }
+                            }
+                            continue;
+                        }
                         if !st.session.carriers.contains_key(&fake_id){st.session.attach_carrier(fake_id.clone(),"faketcp".into());}
                         if st.session.on_packet(pkt,&fake_id,now){
                             st.path_addrs.insert(fake_id.clone(), (0, peer));
@@ -1743,7 +1759,7 @@ async fn run_server(
                 };
                 if let Ok(h)=SessionHeader::unpack(pkt){
                     if let Some(st)=sessions.get_mut(&h.session_id){
-                        if !st.session.handshake_complete {continue;}
+                        if !st.session.handshake_complete || h.msg_type == MsgType::HandshakeInit {continue;}
                         if !st.session.carriers.contains_key(&side_id){st.session.attach_carrier(side_id.clone(),"faketcp".into());}
                         if let Some(ref mut tobfs) = text_obfs {
                             tobfs.bind_session(ObfsPeerId::Path(side_id.clone()), h.session_id);
@@ -1791,14 +1807,14 @@ async fn run_server(
                         if !sessions.contains_key(&sid) && hdr.msg_type == MsgType::HandshakeInit {
                             if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,&pkt){continue;}
                             let (ev_tx, ev_rx) = mpsc::channel(256);
-                            let sess = KazeSession::new(
+                            let sess = KazeSession::try_new(
                                 false,
                                 cfg.clone(),
                                 Some(sid),
                                 cap::ALL,
                                 false,
                                 None,
-                            );
+                            )?;
                             sessions.insert(sid, ServerSessionState {
                                 session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                                 path_addrs: HashMap::new(),
@@ -1811,6 +1827,7 @@ async fn run_server(
                             eprintln!("[kaze] new UDP session {sid:#x} from {peer:?}");
                         }
                         if let Some(st) = sessions.get_mut(&sid) {
+                            if st.session.handshake_complete && hdr.msg_type == MsgType::HandshakeInit {continue;}
                             let known=st.addr_paths.contains_key(&peer); let pid = if let Some(existing) = st.addr_paths.get(&peer) {
                                 existing.clone()
                             } else {
@@ -1845,14 +1862,14 @@ async fn run_server(
                     if !sessions.contains_key(&sid) && hdr.msg_type == MsgType::HandshakeInit {
                             if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,&pkt){continue;}
                         let (ev_tx, ev_rx) = mpsc::channel(256);
-                        let sess = KazeSession::new(
+                        let sess = KazeSession::try_new(
                             false,
                             cfg.clone(),
                             Some(sid),
                             cap::ALL,
                             false,
                             None,
-                        );
+                        )?;
                         sessions.insert(sid, ServerSessionState {
                             session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                             path_addrs: HashMap::new(),
@@ -1866,6 +1883,7 @@ async fn run_server(
                     }
                     if let Some(st) = sessions.get_mut(&sid) {
 
+                        if st.session.handshake_complete && hdr.msg_type == MsgType::HandshakeInit {continue;}
                         if !st.session.carriers.contains_key("tls") {
                             st.session.attach_carrier("tls".into(), if transport=="quic"{"quic"}else{"tcp_tls"}.into());
                         }
@@ -1892,7 +1910,7 @@ async fn run_server(
                             if let Some(entry) = st.streams.get_mut(&sid) {
                                 entry.abort_tcp = Some(sock);
                             } else {
-                                let _ = sock.shutdown(Shutdown::Both);
+                                sock.abort();
                             }
                             continue;
                         }
@@ -1973,6 +1991,15 @@ async fn flush_server_session(
 
     let stream_ids: Vec<u32> = st.session.delivered_stream_data.keys().copied().collect();
     for sid in stream_ids {
+        if st
+            .session
+            .streams
+            .get(&sid)
+            .is_some_and(|stream| stream.failed)
+        {
+            st.session.delivered_stream_data.remove(&sid);
+            continue;
+        }
         let mut bytes = Vec::new();
         if let Some(q) = st.session.delivered_stream_data.get_mut(&sid) {
             while let Some(b) = q.pop_front() {
@@ -2030,11 +2057,9 @@ async fn flush_server_session(
                                     let _ =
                                         ev_tx.send(StreamEvent::Data(sid, socks_reply(0))).await;
                                 }
-                                if let Some(abort) =
-                                    spawn_tcp_bridge(sid, tcp, rx_from_tunnel, ev_tx.clone())
-                                {
-                                    let _ = ev_tx.send(StreamEvent::Abort(sid, abort)).await;
-                                }
+                                let tasks =
+                                    spawn_tcp_bridge(sid, tcp, rx_from_tunnel, ev_tx.clone());
+                                let _ = ev_tx.send(StreamEvent::Abort(sid, tasks)).await;
                             }
                             _ => {
                                 if dial {
@@ -2215,7 +2240,8 @@ async fn run_client(
     }
     let mem_store = PathMemoryStore::new(cfg.resume.memory_ttl_s, memory_file);
 
-    let mut session = KazeSession::new(true, cfg.clone(), None, cap::ALL, false, Some(mem_store));
+    let mut session =
+        KazeSession::try_new(true, cfg.clone(), None, cap::ALL, false, Some(mem_store))?;
 
     let mut udp_sockets: HashMap<String, Arc<UdpSocket>> = HashMap::new();
     let mut fake_paths: HashMap<String, Arc<kaze::faketcp::FakeTcp>> = HashMap::new();
@@ -2226,6 +2252,7 @@ async fn run_client(
     let mut fake_rx: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut dns_retry: Option<std::net::IpAddr> = None;
 
+    let mut dns_worker = None;
     let client_result: Result<(), String> = async {
         let num_paths = paths.clamp(1, 16);
         if transport == "udp" || transport == "auto" {
@@ -2690,7 +2717,6 @@ async fn run_client(
         let mut dns_tick = tokio::time::interval(Duration::from_secs(dns_refresh_secs.max(1)));
         dns_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (dns_tx, mut dns_rx) = mpsc::channel::<DnsFakeMsg>(16);
-        let mut dns_busy = false;
 
         loop {
             if bench {
@@ -2725,7 +2751,7 @@ async fn run_client(
                     let now = mono_secs(origin);
                     let (tx_to_tcp, rx_from_tunnel) = mpsc::channel::<Vec<u8>>(256);
                     let abort_tcp =
-                        spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone());
+                        Some(spawn_tcp_bridge(conn.stream_id, conn.tcp, rx_from_tunnel, stream_ev_tx.clone()));
                     active_streams.insert(conn.stream_id, ActiveStream {
                         decoder: StreamFrameDecoder::default(),
                         opened: true,
@@ -2892,7 +2918,7 @@ async fn run_client(
                             );
                         }
                         DnsFakeMsg::Done { switched, new_ip } => {
-                            dns_busy = false;
+                            if let Some(worker) = dns_worker.take() { let _ = worker.await; }
                             if switched {
                                 dns_retry = None;
                                 session.network_changed();
@@ -2902,7 +2928,7 @@ async fn run_client(
                         }
                     }
                 }
-                _ = dns_tick.tick(), if dns_enabled && !dns_busy => {
+                _ = dns_tick.tick(), if dns_enabled && dns_worker.is_none() => {
                     match ports::resolve_all(&server, Some(ports::DEFAULT_REMOTE_PORT)).await {
                         Ok(resolved) => {
                             let ips: Vec<_> = {
@@ -3001,16 +3027,16 @@ async fn run_client(
                                             dns_retry = Some(new_ip);
                                         }
                                     } else {
-                                        dns_busy = true;
                                         let dns_tx = dns_tx.clone();
                                         let hello = session.cached_handshake_init();
+                                        let response = session.cached_handshake_response().map(Vec::from);
                                         let psk = cfg.psk.clone();
                                         let server_name = server_name.clone();
                                         let ca = ca.clone();
                                         let profile = profile.clone();
                                         let stack =
                                             faketcp_stack.resolve_for_profile(profile.as_ref());
-                                        tokio::spawn(async move {
+                                        dns_worker = Some(tokio::spawn(async move {
                                             let mut all_ok = switched;
                                             for (pid, old_remote) in fake_jobs {
                                                 let next =
@@ -3035,7 +3061,7 @@ async fn run_client(
                                                     ft.clone(),
                                                     next,
                                                     camouflage,
-                                                    hello.as_deref(),
+                                                    hello.as_deref().zip(response.as_deref()),
                                                     &psk,
                                                     &server_name,
                                                     ca.as_deref(),
@@ -3071,7 +3097,7 @@ async fn run_client(
                                                     new_ip,
                                                 })
                                                 .await;
-                                        });
+                                        }));
                                     }
                                 }
                             }
@@ -3133,6 +3159,10 @@ async fn run_client(
         Ok(())
     }.await;
 
+    if let Some(worker) = dns_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     for handle in udp_rx.into_values().chain(fake_rx.into_values()) {
         handle.abort();
     }
@@ -3731,6 +3761,63 @@ mod cli_tests {
             assert_eq!(received, ("udp-0".to_string(), reply.to_vec()));
             reader.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn retiring_fallback_before_first_poll_drains_final_payload() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = Arc::new(kaze::faketcp::FakeTcp::bind(local, vec![]).await.unwrap());
+        let backend = TcpListener::bind(local).await.unwrap();
+        let (done, _rx) = mpsc::channel(1);
+        let route = fallback_route(
+            server,
+            local,
+            b"first".to_vec(),
+            backend.local_addr().unwrap().to_string(),
+            done,
+        );
+        route.tx.try_send(b"last".to_vec()).unwrap();
+        drop(route);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (mut socket, _) = backend.accept().await.unwrap();
+            let mut data = Vec::new();
+            socket.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"firstlast");
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn path_refresh_retries_until_the_exact_response_arrives() {
+        use kaze::faketcp::FakeTcp;
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let local = "127.0.0.1:0".parse().unwrap();
+        let server = FakeTcp::bind(local, vec![]).await.unwrap();
+        let remote = server.local_addr();
+        let client = Arc::new(FakeTcp::bind(local, vec![remote]).await.unwrap());
+        let responder = tokio::spawn(async move {
+            let (peer, _) = server.recv_frame().await.unwrap();
+            server.send_frame(peer, b"wrong").await.unwrap();
+            let (_, retry) = server.recv_frame().await.unwrap();
+            assert_eq!(retry, b"hello");
+            server.send_frame(peer, b"right").await.unwrap();
+        });
+        let profile = kaze::profile::default_profile();
+        prepare_fake_replacement(
+            client,
+            remote,
+            kaze::camouflage::FakeTcpCamouflage::None,
+            Some((b"hello", b"right")),
+            &[],
+            "",
+            None,
+            profile.as_ref(),
+        )
+        .await
+        .unwrap();
+        responder.await.unwrap();
     }
 
     #[tokio::test]

@@ -67,6 +67,21 @@ pub fn spawn_faketcp(
     })
 }
 
+/// The demultiplexer owns peer closure and checks the route identity on completion.
+pub async fn relay_faketcp(
+    ft: std::sync::Arc<crate::faketcp::FakeTcp>,
+    peer: SocketAddr,
+    first: Vec<u8>,
+    dest: String,
+    inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
+) {
+    let Ok(_permit) = slots().try_acquire_owned() else {
+        return;
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let _ = splice_faketcp_inner(ft, peer, first, dest, inbound, deadline).await;
+}
+
 pub async fn splice_faketcp(
     ft: std::sync::Arc<crate::faketcp::FakeTcp>,
     peer: SocketAddr,
@@ -101,16 +116,6 @@ async fn splice_faketcp_inner(
     loop {
         tokio::select! {
             biased;
-            read = tokio::time::timeout(idle, outbound.read(&mut buf)) => {
-                match read {
-                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                    Ok(Ok(n)) => {
-                        if ft.send_frame(peer, &buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
             frame = tokio::time::timeout(idle, inbound.recv()) => {
                 match frame {
                     Ok(Some(pkt)) => {
@@ -127,6 +132,16 @@ async fn splice_faketcp_inner(
                         }
                     }
                     Ok(None) | Err(_) => break,
+                }
+            }
+            read = tokio::time::timeout(idle, outbound.read(&mut buf)) => {
+                match read {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => {
+                        if ft.send_frame(peer, &buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
         }

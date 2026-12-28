@@ -1268,14 +1268,76 @@ fn faketcp_tls_camouflage_mtu_reserves_record_overhead() {
 }
 
 #[test]
-fn lost_stream_chunk_after_mtu_shrink_does_not_block_forever() {
-    let (mut client, _server) = make_pair();
-    let size = client.mtu_budget.max_inner_payload_bytes();
-    assert!(client.send_stream(1, &vec![42; size], 11.0));
+fn lost_stream_chunk_after_mtu_shrink_retries_intact() {
+    let (mut client, mut server) = make_pair();
+    let payload = vec![42; client.mtu_budget.max_inner_payload_bytes()];
+    assert!(client.send_stream(1, &payload, 11.0));
     client.outbox.clear();
     assert!(client.mtu_budget.clamp_for_blackhole(None));
     client.tick_ms(13.5);
+    assert!(!client.streams[&1].failed);
+    assert_eq!(client.metrics.stream_retransmits, 1);
+    for (pid, pkt) in client.outbox.drain(..) {
+        server.on_packet(&pkt, &pid, 13.51);
+    }
+    assert_eq!(server.delivered_stream_data[&1], payload);
+    for (pid, pkt) in server.outbox.drain(..) {
+        client.on_packet(&pkt, &pid, 13.52);
+    }
+    assert!(client.streams[&1].in_flight.is_empty());
+}
+
+#[test]
+fn mtu_retry_limit_keeps_failed_stream_closed() {
+    let (mut client, mut server) = make_pair();
+    client.cfg.path.max_retries = 1;
+    let payload = vec![42; client.mtu_budget.max_inner_payload_bytes()];
+    assert!(client.send_stream(1, &payload, 11.0));
+    assert!(client.mtu_budget.clamp_for_blackhole(None));
+    client.tick_ms(13.5);
+    client.tick_ms(20.0);
     assert!(client.streams[&1].failed);
     assert!(client.streams[&1].in_flight.is_empty());
-    assert!(client.send_stream(2, b"still usable", 13.6));
+    assert!(server.send_stream(1, b"DIAL", 20.1));
+    for (pid, pkt) in server.outbox.drain(..) {
+        client.on_packet(&pkt, &pid, 20.2);
+    }
+    assert!(!client.delivered_stream_data.contains_key(&1));
+    assert!(client.send_stream(2, b"still usable", 20.3));
+}
+
+#[test]
+fn invalid_tls_reserve_is_reported_before_activation() {
+    let mut cfg = KazeConfig::new(test_psk()).unwrap();
+    cfg.mtu.faketcp_tls_camouflage = true;
+    cfg.mtu.outer_pmtu = (256..600)
+        .find(|&size| {
+            MtuBudget::compute(
+                "faketcp",
+                size,
+                cfg.mtu.ip_header_bytes,
+                cfg.mtu.pad_reserve_bytes,
+            )
+            .is_ok()
+        })
+        .unwrap();
+    let err = KazeSession::try_new(true, cfg, None, cap::ALL, true, None)
+        .err()
+        .unwrap();
+    assert!(err.contains("TLS reserve"), "{err}");
+}
+
+#[test]
+fn cached_init_can_get_a_direct_response_without_authenticating_a_path() {
+    let (client, mut server) = make_pair();
+    let mut init = client.cached_handshake_init().unwrap();
+    assert!(!server.on_packet(&init, "udp-0", 11.0));
+    assert!(server.outbox.is_empty());
+    assert_eq!(
+        server.path_refresh_response(&init, 11.0),
+        client.cached_handshake_response()
+    );
+    assert!(server.path_refresh_response(&init, 11.01).is_none());
+    init[76] ^= 1;
+    assert!(server.path_refresh_response(&init, 12.0).is_none());
 }
