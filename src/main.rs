@@ -1518,6 +1518,162 @@ fn take_idle_ready_batch(
     (udp, tls, drained)
 }
 
+struct IdleReadyPass<'a> {
+    session: &'a mut KazeSession,
+    udp_in_rx: &'a mut mpsc::Receiver<(String, Vec<u8>)>,
+    tls_in_rx: &'a mut mpsc::Receiver<Vec<u8>>,
+    sidecar_rx: &'a mut HashMap<String, ClientRxObfs>,
+    client_text_obfs: &'a mut Option<ClientUdpObfs>,
+    pending_plain: &'a mut std::collections::VecDeque<String>,
+    fake_rx: &'a mut HashMap<String, tokio::task::JoinHandle<()>>,
+    fake_paths: &'a mut HashMap<String, Arc<kaze::faketcp::FakeTcp>>,
+    client_guards: &'a mut HashMap<String, kaze::firewall::FirewallGuard>,
+    fake_remotes: &'a mut HashMap<String, SocketAddr>,
+    fake_camo: &'a mut HashMap<String, kaze::camouflage::CamouflagePath>,
+    udp_in_tx: &'a mpsc::Sender<(String, Vec<u8>)>,
+    udp_sockets: &'a HashMap<String, Arc<UdpSocket>>,
+    tls_out_tx: Option<&'a mpsc::Sender<Vec<u8>>>,
+    tun: Option<&'a TunDevice>,
+    active_streams: &'a mut HashMap<u32, ActiveStream>,
+    bench: bool,
+    bench_sent: &'a mut HashMap<u64, f64>,
+    bench_rtts_ms: &'a mut Vec<f64>,
+    bench_rx_bytes: &'a mut u64,
+    idle_rotate_started: &'a mut Option<(String, f64, f64)>,
+    idle_rotate_secs: u64,
+    idle_backoff: &'a mut HashMap<String, (f64, u32)>,
+    idle_last_rotated: &'a mut HashMap<String, f64>,
+}
+
+enum IdleReadyPassResult {
+    Pending { ready: DnsFakeReady },
+    Committed,
+    Aborted,
+}
+
+async fn handle_idle_ready_pass(
+    ready: DnsFakeReady,
+    pass: &mut IdleReadyPass<'_>,
+    now: f64,
+) -> IdleReadyPassResult {
+    let pid = ready.pid.clone();
+    let (udp_batch, tls_batch, drained) =
+        take_idle_ready_batch(pass.udp_in_rx, pass.tls_in_rx, IDLE_READY_DRAIN_BATCH);
+    for (in_pid, in_pkt) in udp_batch {
+        let Some(in_pkt) = decode_client_path_packet(
+            &in_pid,
+            in_pkt,
+            pass.sidecar_rx,
+            pass.client_text_obfs.as_ref(),
+        ) else {
+            continue;
+        };
+        if pass.pending_plain.contains(&in_pid) {
+            if admit_plain_fake_path(pass.session, &in_pid, &in_pkt, now) {
+                pass.pending_plain.retain(|id| id != &in_pid);
+                note_fake_path_destination(pass.session, pass.fake_remotes, &in_pid);
+                observe_client_fake_mss(pass.session, pass.fake_paths, pass.fake_remotes, &in_pid)
+                    .await;
+            }
+            continue;
+        }
+        if pass.session.on_packet(&in_pkt, &in_pid, now) {
+            observe_client_fake_mss(pass.session, pass.fake_paths, pass.fake_remotes, &in_pid)
+                .await;
+        }
+        drain_client_rx(
+            pass.session,
+            pass.tun,
+            pass.active_streams,
+            pass.bench,
+            pass.bench_sent,
+            pass.bench_rtts_ms,
+            pass.bench_rx_bytes,
+            now,
+        )
+        .await;
+    }
+    for in_pkt in tls_batch {
+        pass.session.on_packet(&in_pkt, "tls", now);
+        drain_client_rx(
+            pass.session,
+            pass.tun,
+            pass.active_streams,
+            pass.bench,
+            pass.bench_sent,
+            pass.bench_rtts_ms,
+            pass.bench_rx_bytes,
+            now,
+        )
+        .await;
+    }
+    flush_client_outbox(
+        pass.session,
+        pass.udp_sockets,
+        pass.fake_paths,
+        pass.fake_remotes,
+        pass.tls_out_tx,
+        pass.client_text_obfs,
+        now,
+        pass.fake_camo,
+    )
+    .await;
+    let still_idle =
+        pass.idle_rotate_started
+            .as_ref()
+            .is_some_and(|(started_pid, started_rx, started_tx)| {
+                started_pid == &pid
+                    && idle_rotate_commit_allowed(
+                        now,
+                        *started_rx,
+                        *started_tx,
+                        pass.session.last_user_rx,
+                        pass.session.last_user_tx,
+                        pass.idle_rotate_secs,
+                    )
+            });
+    match idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, still_idle) {
+        IdleReadyDrainDecision::Abort => {
+            let _ = ready.ft.close_conn(ready.next).await;
+            drop(ready);
+            *pass.idle_rotate_started = None;
+            IdleReadyPassResult::Aborted
+        }
+        IdleReadyDrainDecision::Commit => {
+            apply_fake_path_ready(
+                ready,
+                pass.session,
+                pass.fake_rx,
+                pass.fake_paths,
+                pass.client_guards,
+                pass.fake_remotes,
+                pass.pending_plain,
+                pass.fake_camo,
+                pass.udp_in_tx,
+            )
+            .await;
+            pass.idle_backoff.remove(&pid);
+            pass.idle_last_rotated.insert(pid.clone(), now);
+            pass.session
+                .send_encrypted(MsgType::Keepalive, &[], &pid, now, "keepalive", false);
+            flush_client_outbox(
+                pass.session,
+                pass.udp_sockets,
+                pass.fake_paths,
+                pass.fake_remotes,
+                pass.tls_out_tx,
+                pass.client_text_obfs,
+                now,
+                pass.fake_camo,
+            )
+            .await;
+            *pass.idle_rotate_started = None;
+            IdleReadyPassResult::Committed
+        }
+        IdleReadyDrainDecision::Continue => IdleReadyPassResult::Pending { ready },
+    }
+}
+
 fn resolve_idle_rotate_secs(cli: Option<u64>, env_val: Option<&str>) -> Result<u64, String> {
     let value = if let Some(v) = cli {
         v
@@ -3263,137 +3419,43 @@ async fn run_client(
             }
 
             if let Some(ready) = pending_idle_ready.take() {
-                let pid = ready.pid.clone();
                 let now = mono_secs(origin);
-                let (udp_batch, tls_batch, drained) =
-                    take_idle_ready_batch(&mut udp_in_rx, &mut tls_in_rx, IDLE_READY_DRAIN_BATCH);
-                for (in_pid, in_pkt) in udp_batch {
-                    let Some(in_pkt) = decode_client_path_packet(
-                        &in_pid,
-                        in_pkt,
-                        &mut sidecar_rx,
-                        client_text_obfs.as_ref(),
-                    ) else {
-                        continue;
-                    };
-                    if pending_plain.contains(&in_pid) {
-                        if admit_plain_fake_path(&mut session, &in_pid, &in_pkt, now) {
-                            pending_plain.retain(|id| id != &in_pid);
-                            note_fake_path_destination(&mut session, &fake_remotes, &in_pid);
-                            observe_client_fake_mss(
-                                &mut session,
-                                &fake_paths,
-                                &fake_remotes,
-                                &in_pid,
-                            )
-                            .await;
-                        }
-                        continue;
-                    }
-                    if session.on_packet(&in_pkt, &in_pid, now) {
-                        observe_client_fake_mss(
-                            &mut session,
-                            &fake_paths,
-                            &fake_remotes,
-                            &in_pid,
-                        )
-                        .await;
-                    }
-                    drain_client_rx(
-                        &mut session,
-                        tun.as_deref(),
-                        &mut active_streams,
+                match handle_idle_ready_pass(
+                    ready,
+                    &mut IdleReadyPass {
+                        session: &mut session,
+                        udp_in_rx: &mut udp_in_rx,
+                        tls_in_rx: &mut tls_in_rx,
+                        sidecar_rx: &mut sidecar_rx,
+                        client_text_obfs: &mut client_text_obfs,
+                        pending_plain: &mut pending_plain,
+                        fake_rx: &mut fake_rx,
+                        fake_paths: &mut fake_paths,
+                        client_guards: &mut client_guards,
+                        fake_remotes: &mut fake_remotes,
+                        fake_camo: &mut fake_camo,
+                        udp_in_tx: &udp_in_tx,
+                        udp_sockets: &udp_sockets,
+                        tls_out_tx: tls_out_tx.as_ref(),
+                        tun: tun.as_deref(),
+                        active_streams: &mut active_streams,
                         bench,
-                        &mut bench_sent,
-                        &mut bench_rtts_ms,
-                        &mut bench_rx_bytes,
-                        now,
-                    )
-                    .await;
-                }
-                for in_pkt in tls_batch {
-                    session.on_packet(&in_pkt, "tls", now);
-                    drain_client_rx(
-                        &mut session,
-                        tun.as_deref(),
-                        &mut active_streams,
-                        bench,
-                        &mut bench_sent,
-                        &mut bench_rtts_ms,
-                        &mut bench_rx_bytes,
-                        now,
-                    )
-                    .await;
-                }
-                flush_client_outbox(
-                    &mut session,
-                    &udp_sockets,
-                    &fake_paths,
-                    &fake_remotes,
-                    tls_out_tx.as_ref(),
-                    &mut client_text_obfs,
-                    now,
-                    &fake_camo,
-                )
-                .await;
-                let still_idle = idle_rotate_started.as_ref().is_some_and(
-                    |(started_pid, started_rx, started_tx)| {
-                        started_pid == &pid
-                            && idle_rotate_commit_allowed(
-                                now,
-                                *started_rx,
-                                *started_tx,
-                                session.last_user_rx,
-                                session.last_user_tx,
-                                idle_rotate_secs,
-                            )
+                        bench_sent: &mut bench_sent,
+                        bench_rtts_ms: &mut bench_rtts_ms,
+                        bench_rx_bytes: &mut bench_rx_bytes,
+                        idle_rotate_started: &mut idle_rotate_started,
+                        idle_rotate_secs,
+                        idle_backoff: &mut idle_backoff,
+                        idle_last_rotated: &mut idle_last_rotated,
                     },
-                );
-                match idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, still_idle) {
-                    IdleReadyDrainDecision::Abort => {
-                        let _ = ready.ft.close_conn(ready.next).await;
-                        drop(ready);
-                        idle_rotate_started = None;
-                    }
-                    IdleReadyDrainDecision::Commit => {
-                        apply_fake_path_ready(
-                            ready,
-                            &mut session,
-                            &mut fake_rx,
-                            &mut fake_paths,
-                            &mut client_guards,
-                            &mut fake_remotes,
-                            &mut pending_plain,
-                            &mut fake_camo,
-                            &udp_in_tx,
-                        )
-                        .await;
-                        idle_backoff.remove(&pid);
-                        idle_last_rotated.insert(pid.clone(), now);
-                        session.send_encrypted(
-                            MsgType::Keepalive,
-                            &[],
-                            &pid,
-                            now,
-                            "keepalive",
-                            false,
-                        );
-                        flush_client_outbox(
-                            &mut session,
-                            &udp_sockets,
-                            &fake_paths,
-                            &fake_remotes,
-                            tls_out_tx.as_ref(),
-                            &mut client_text_obfs,
-                            now,
-                            &fake_camo,
-                        )
-                        .await;
-                        idle_rotate_started = None;
-                    }
-                    IdleReadyDrainDecision::Continue => {
+                    now,
+                )
+                .await
+                {
+                    IdleReadyPassResult::Pending { ready, .. } => {
                         pending_idle_ready = Some(ready);
                     }
+                    IdleReadyPassResult::Committed | IdleReadyPassResult::Aborted => {}
                 }
             }
 
@@ -4922,48 +4984,277 @@ mod cli_tests {
         );
     }
 
+    fn handshake_idle_pair() -> (KazeSession, KazeSession) {
+        let mut cfg = KazeConfig::new(vec![9; 32]).unwrap();
+        cfg.path.max_retries = 1;
+        let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+        let mut server =
+            KazeSession::new(false, cfg, Some(client.session_id), cap::ALL, true, None);
+        client.attach_carrier("udp-0".into(), "udp".into());
+        server.attach_carrier("udp-0".into(), "udp".into());
+        client.send_hello("udp-0", 10.0);
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 10.01);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 10.02);
+        }
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 10.03);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 10.04);
+        }
+        client.outbox.clear();
+        server.outbox.clear();
+        (client, server)
+    }
+
+    async fn idle_ready_fixture() -> (
+        DnsFakeReady,
+        mpsc::Sender<(String, Vec<u8>)>,
+        mpsc::Receiver<(String, Vec<u8>)>,
+        mpsc::Receiver<Vec<u8>>,
+        Arc<UdpSocket>,
+        UdpSocket,
+        tokio::task::JoinHandle<()>,
+    ) {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let remote = server.local_addr();
+        let pump = tokio::spawn(async move {
+            loop {
+                if server.recv_frame().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (old, _old_guard) =
+            bind_client_fake(remote, kaze::profile::TcpStackProfile::linux(), false)
+                .await
+                .unwrap();
+        old.connect(remote).await.unwrap();
+        old.wait_established(remote).await.unwrap();
+        let (fresh, guard) =
+            bind_client_fake(remote, kaze::profile::TcpStackProfile::linux(), false)
+                .await
+                .unwrap();
+        fresh.connect(remote).await.unwrap();
+        fresh.wait_established(remote).await.unwrap();
+        let (udp_tx, udp_rx) = mpsc::channel(256);
+        let (_tls_tx, tls_rx) = mpsc::channel(8);
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(peer.local_addr().unwrap()).await.unwrap();
+        let ready = DnsFakeReady {
+            pid: "fake-0".into(),
+            old_remote: remote,
+            next: remote,
+            ft: fresh,
+            guard,
+            path: None,
+            frames: Vec::new(),
+        };
+        (ready, udp_tx, udp_rx, tls_rx, Arc::new(sock), peer, pump)
+    }
+
     #[tokio::test]
     async fn idle_ready_continuous_inbound_does_not_drain_unbounded() {
-        let (udp_tx, mut udp_rx) = mpsc::channel::<(String, Vec<u8>)>(256);
-        let (_tls_tx, mut tls_rx) = mpsc::channel::<Vec<u8>>(8);
-        let mut ticks = 0usize;
-        let mut committed = false;
-        for pass in 0..8u8 {
-            for i in 0..32u8 {
-                udp_tx
-                    .try_send(("udp-0".into(), vec![pass, i]))
-                    .expect("sustained input must stay queued");
+        let (mut client, _server) = handshake_idle_pair();
+        let started_rx = client.last_user_rx;
+        let started_tx = client.last_user_tx;
+        let (ready, udp_tx, mut udp_rx, mut tls_rx, sock, peer, pump) = idle_ready_fixture().await;
+        let mut sidecar_rx = HashMap::new();
+        let mut client_text_obfs = None;
+        let mut pending_plain = std::collections::VecDeque::new();
+        let mut fake_rx = HashMap::new();
+        let mut fake_paths = HashMap::new();
+        let mut client_guards = HashMap::new();
+        let mut fake_remotes = HashMap::new();
+        let mut fake_camo = HashMap::new();
+        let mut udp_sockets = HashMap::new();
+        udp_sockets.insert("udp-0".into(), sock);
+        let mut active_streams = HashMap::new();
+        let mut bench_sent = HashMap::new();
+        let mut bench_rtts_ms = Vec::new();
+        let mut bench_rx_bytes = 0u64;
+        let mut idle_rotate_started = Some(("fake-0".into(), started_rx, started_tx));
+        let mut idle_backoff = HashMap::new();
+        let mut idle_last_rotated = HashMap::new();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let producer_stop = stop.clone();
+        let producer_tx = udp_tx.clone();
+        let producer = tokio::spawn(async move {
+            while !producer_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = producer_tx.try_send(("udp-0".into(), b"not-a-kaze-frame".to_vec()));
+                tokio::task::yield_now().await;
             }
-            let (udp, _tls, drained) =
-                take_idle_ready_batch(&mut udp_rx, &mut tls_rx, IDLE_READY_DRAIN_BATCH);
-            assert_eq!(drained, IDLE_READY_DRAIN_BATCH);
-            assert_eq!(udp.len(), IDLE_READY_DRAIN_BATCH);
-            assert_eq!(
-                idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, true),
-                IdleReadyDrainDecision::Continue
-            );
-            ticks += 1;
-        }
-        assert_eq!(ticks, 8, "event loop must keep making progress");
-        assert!(!committed, "sustained input must defer commit");
+        });
 
-        loop {
-            let (_udp, _tls, drained) =
-                take_idle_ready_batch(&mut udp_rx, &mut tls_rx, IDLE_READY_DRAIN_BATCH);
-            match idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, true) {
-                IdleReadyDrainDecision::Continue => continue,
-                IdleReadyDrainDecision::Commit => {
+        let mut pending = Some(ready);
+        let mut ticks = 0usize;
+        let mut flushes = 0usize;
+        for _ in 0..12 {
+            while udp_rx.len() < IDLE_READY_DRAIN_BATCH {
+                tokio::task::yield_now().await;
+            }
+            client
+                .outbox
+                .push_back(("udp-0".into(), b"flush-between-passes".to_vec()));
+            let ready = pending.take().expect("rotation stays pending");
+            match handle_idle_ready_pass(
+                ready,
+                &mut IdleReadyPass {
+                    session: &mut client,
+                    udp_in_rx: &mut udp_rx,
+                    tls_in_rx: &mut tls_rx,
+                    sidecar_rx: &mut sidecar_rx,
+                    client_text_obfs: &mut client_text_obfs,
+                    pending_plain: &mut pending_plain,
+                    fake_rx: &mut fake_rx,
+                    fake_paths: &mut fake_paths,
+                    client_guards: &mut client_guards,
+                    fake_remotes: &mut fake_remotes,
+                    fake_camo: &mut fake_camo,
+                    udp_in_tx: &udp_tx,
+                    udp_sockets: &udp_sockets,
+                    tls_out_tx: None,
+                    tun: None,
+                    active_streams: &mut active_streams,
+                    bench: false,
+                    bench_sent: &mut bench_sent,
+                    bench_rtts_ms: &mut bench_rtts_ms,
+                    bench_rx_bytes: &mut bench_rx_bytes,
+                    idle_rotate_started: &mut idle_rotate_started,
+                    idle_rotate_secs: 30,
+                    idle_backoff: &mut idle_backoff,
+                    idle_last_rotated: &mut idle_last_rotated,
+                },
+                41.0,
+            )
+            .await
+            {
+                IdleReadyPassResult::Pending { ready } => {
+                    pending = Some(ready);
+                }
+                IdleReadyPassResult::Committed => {
+                    panic!("sustained input must defer commit")
+                }
+                IdleReadyPassResult::Aborted => panic!("idle frames must not abort"),
+            }
+            let mut buf = [0u8; 64];
+            let n = tokio::time::timeout(Duration::from_secs(1), peer.recv(&mut buf))
+                .await
+                .expect("outbox flush must run between drain passes")
+                .unwrap();
+            assert_eq!(&buf[..n], b"flush-between-passes");
+            flushes += 1;
+            ticks += 1;
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(ticks, 12);
+        assert_eq!(flushes, 12);
+        assert!(pending.is_some());
+        assert!(idle_rotate_started.is_some());
+
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        producer.await.unwrap();
+        let mut committed = false;
+        while let Some(ready) = pending.take() {
+            match handle_idle_ready_pass(
+                ready,
+                &mut IdleReadyPass {
+                    session: &mut client,
+                    udp_in_rx: &mut udp_rx,
+                    tls_in_rx: &mut tls_rx,
+                    sidecar_rx: &mut sidecar_rx,
+                    client_text_obfs: &mut client_text_obfs,
+                    pending_plain: &mut pending_plain,
+                    fake_rx: &mut fake_rx,
+                    fake_paths: &mut fake_paths,
+                    client_guards: &mut client_guards,
+                    fake_remotes: &mut fake_remotes,
+                    fake_camo: &mut fake_camo,
+                    udp_in_tx: &udp_tx,
+                    udp_sockets: &udp_sockets,
+                    tls_out_tx: None,
+                    tun: None,
+                    active_streams: &mut active_streams,
+                    bench: false,
+                    bench_sent: &mut bench_sent,
+                    bench_rtts_ms: &mut bench_rtts_ms,
+                    bench_rx_bytes: &mut bench_rx_bytes,
+                    idle_rotate_started: &mut idle_rotate_started,
+                    idle_rotate_secs: 30,
+                    idle_backoff: &mut idle_backoff,
+                    idle_last_rotated: &mut idle_last_rotated,
+                },
+                41.0,
+            )
+            .await
+            {
+                IdleReadyPassResult::Pending { ready, .. } => pending = Some(ready),
+                IdleReadyPassResult::Committed => {
                     committed = true;
                     break;
                 }
-                IdleReadyDrainDecision::Abort => panic!("drained idle queue must commit"),
+                IdleReadyPassResult::Aborted => panic!("drained idle queue must commit"),
             }
         }
         assert!(committed);
-        assert_eq!(
-            idle_ready_drain_decision(0, IDLE_READY_DRAIN_BATCH, false),
-            IdleReadyDrainDecision::Abort
-        );
+        assert!(idle_rotate_started.is_none());
+        for handle in fake_rx.values() {
+            handle.abort();
+        }
+
+        let (mut client, mut server) = handshake_idle_pair();
+        let started_rx = client.last_user_rx;
+        let started_tx = client.last_user_tx;
+        let (ready, udp_tx, mut udp_rx, mut tls_rx, sock, _peer, pump2) =
+            idle_ready_fixture().await;
+        assert!(server.send_datagram(b"user-during-ready", 40.5, None));
+        let (_pid, user_pkt) = server.outbox.pop_front().unwrap();
+        udp_tx.send(("udp-0".into(), user_pkt)).await.unwrap();
+        let mut idle_rotate_started = Some(("fake-0".into(), started_rx, started_tx));
+        let mut udp_sockets = HashMap::new();
+        udp_sockets.insert("udp-0".into(), sock);
+        let result = handle_idle_ready_pass(
+            ready,
+            &mut IdleReadyPass {
+                session: &mut client,
+                udp_in_rx: &mut udp_rx,
+                tls_in_rx: &mut tls_rx,
+                sidecar_rx: &mut HashMap::new(),
+                client_text_obfs: &mut None,
+                pending_plain: &mut std::collections::VecDeque::new(),
+                fake_rx: &mut HashMap::new(),
+                fake_paths: &mut HashMap::new(),
+                client_guards: &mut HashMap::new(),
+                fake_remotes: &mut HashMap::new(),
+                fake_camo: &mut HashMap::new(),
+                udp_in_tx: &udp_tx,
+                udp_sockets: &udp_sockets,
+                tls_out_tx: None,
+                tun: None,
+                active_streams: &mut HashMap::new(),
+                bench: false,
+                bench_sent: &mut HashMap::new(),
+                bench_rtts_ms: &mut Vec::new(),
+                bench_rx_bytes: &mut 0,
+                idle_rotate_started: &mut idle_rotate_started,
+                idle_rotate_secs: 30,
+                idle_backoff: &mut HashMap::new(),
+                idle_last_rotated: &mut HashMap::new(),
+            },
+            41.0,
+        )
+        .await;
+        assert!(matches!(result, IdleReadyPassResult::Aborted));
+        assert!(idle_rotate_started.is_none());
+        pump.abort();
+        pump2.abort();
     }
 
     #[test]
