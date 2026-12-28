@@ -230,6 +230,118 @@ pub struct QuicProfileSpec {
 ///
 /// Implement this trait and register it in [`ProfileRegistry`] to add a new
 /// browser or custom handshake fingerprint without changing TLS/QUIC core code.
+/// Operating-system TCP/IP stack shape emulated by fake-TCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcpStackKind {
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl TcpStackKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::Macos => "macos",
+        }
+    }
+}
+
+/// CLI/env override for fake-TCP OS stack shape (`--faketcp-stack`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TcpStackOverride {
+    #[default]
+    Auto,
+    Linux,
+    Windows,
+    Macos,
+}
+
+impl TcpStackOverride {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "linux" => Ok(Self::Linux),
+            "windows" | "win" => Ok(Self::Windows),
+            "macos" | "darwin" | "osx" => Ok(Self::Macos),
+            other => Err(format!(
+                "unknown faketcp stack '{other}'; expected one of: auto, linux, windows, macos"
+            )),
+        }
+    }
+
+    /// Resolve the stack for a client using its active handshake profile.
+    pub fn resolve_for_profile(self, profile: &dyn HandshakeProfile) -> TcpStackProfile {
+        match self {
+            Self::Auto => profile.tcp_stack(),
+            Self::Linux => TcpStackProfile::linux(),
+            Self::Windows => TcpStackProfile::windows(),
+            Self::Macos => TcpStackProfile::macos(),
+        }
+    }
+
+    /// Resolve the stack for a server (defaults to Linux under `auto`).
+    pub fn resolve_for_server(self) -> TcpStackProfile {
+        match self {
+            Self::Auto | Self::Linux => TcpStackProfile::linux(),
+            Self::Windows => TcpStackProfile::windows(),
+            Self::Macos => TcpStackProfile::macos(),
+        }
+    }
+}
+
+/// Per-OS TCP header and option fingerprint parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpStackProfile {
+    pub kind: TcpStackKind,
+    pub ttl: u8,
+    pub window_scale: u8,
+    pub initial_window: u16,
+    pub timestamps: bool,
+    pub df: bool,
+    /// Linux kernels emit IPv4 IP ID = 0 on server SYN-ACK segments.
+    pub synack_zero_ip_id: bool,
+}
+
+impl TcpStackProfile {
+    pub const fn linux() -> Self {
+        Self {
+            kind: TcpStackKind::Linux,
+            ttl: 64,
+            window_scale: 7,
+            initial_window: 64240,
+            timestamps: true,
+            df: true,
+            synack_zero_ip_id: true,
+        }
+    }
+
+    pub const fn windows() -> Self {
+        Self {
+            kind: TcpStackKind::Windows,
+            ttl: 128,
+            window_scale: 8,
+            initial_window: 64240,
+            timestamps: false,
+            df: true,
+            synack_zero_ip_id: false,
+        }
+    }
+
+    pub const fn macos() -> Self {
+        Self {
+            kind: TcpStackKind::Macos,
+            ttl: 64,
+            window_scale: 6,
+            initial_window: 65535,
+            timestamps: true,
+            df: true,
+            synack_zero_ip_id: false,
+        }
+    }
+}
+
 pub trait HandshakeProfile: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -242,6 +354,10 @@ pub trait HandshakeProfile: Send + Sync {
     fn tls_spec(&self) -> TlsProfileSpec;
 
     fn quic_spec(&self) -> QuicProfileSpec;
+
+    fn tcp_stack(&self) -> TcpStackProfile {
+        TcpStackProfile::windows()
+    }
 
     fn build_tcp_hello(&self, psk: &[u8], server_name: &str, keys: &HelloKeys) -> ClientHello {
         build_tcp_hello_from_spec(&self.tls_spec(), psk, server_name, keys)
@@ -332,6 +448,10 @@ pub struct ChromeProfile;
 impl HandshakeProfile for ChromeProfile {
     fn name(&self) -> &'static str {
         "chrome"
+    }
+
+    fn tcp_stack(&self) -> TcpStackProfile {
+        TcpStackProfile::windows()
     }
 
     fn aliases(&self) -> &'static [&'static str] {
@@ -509,6 +629,10 @@ impl HandshakeProfile for FirefoxProfile {
         "firefox"
     }
 
+    fn tcp_stack(&self) -> TcpStackProfile {
+        TcpStackProfile::windows()
+    }
+
     fn aliases(&self) -> &'static [&'static str] {
         &["ff", "nss"]
     }
@@ -655,6 +779,10 @@ pub struct SafariProfile;
 impl HandshakeProfile for SafariProfile {
     fn name(&self) -> &'static str {
         "safari"
+    }
+
+    fn tcp_stack(&self) -> TcpStackProfile {
+        TcpStackProfile::macos()
     }
 
     fn aliases(&self) -> &'static [&'static str] {
@@ -1663,5 +1791,49 @@ mod tests {
                 assert_ne!(kinds[0], *kinds.last().unwrap());
             }
         }
+    }
+
+    #[test]
+    fn tcp_stack_follows_browser_profile_and_allows_override() {
+        assert_eq!(ChromeProfile.tcp_stack(), TcpStackProfile::windows());
+        assert_eq!(FirefoxProfile.tcp_stack(), TcpStackProfile::windows());
+        assert_eq!(SafariProfile.tcp_stack(), TcpStackProfile::macos());
+        assert_eq!(
+            TcpStackOverride::Auto.resolve_for_profile(&ChromeProfile),
+            TcpStackProfile::windows()
+        );
+        assert_eq!(
+            TcpStackOverride::Auto.resolve_for_profile(&SafariProfile),
+            TcpStackProfile::macos()
+        );
+        assert_eq!(
+            TcpStackOverride::Linux.resolve_for_profile(&ChromeProfile),
+            TcpStackProfile::linux()
+        );
+        assert_eq!(
+            TcpStackOverride::Auto.resolve_for_server(),
+            TcpStackProfile::linux()
+        );
+        assert_eq!(
+            TcpStackOverride::Windows.resolve_for_server(),
+            TcpStackProfile::windows()
+        );
+        assert_eq!(
+            TcpStackOverride::parse("auto").unwrap(),
+            TcpStackOverride::Auto
+        );
+        assert_eq!(
+            TcpStackOverride::parse("linux").unwrap(),
+            TcpStackOverride::Linux
+        );
+        assert_eq!(
+            TcpStackOverride::parse("windows").unwrap(),
+            TcpStackOverride::Windows
+        );
+        assert_eq!(
+            TcpStackOverride::parse("macos").unwrap(),
+            TcpStackOverride::Macos
+        );
+        assert!(TcpStackOverride::parse("solaris").is_err());
     }
 }
