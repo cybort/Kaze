@@ -82,11 +82,11 @@ async fn apply_fake_path_ready(
     }
     client_guards.insert(ready.pid.clone(), ready.guard);
     fake_remotes.insert(ready.pid.clone(), ready.next);
-    session.set_path_destination(&ready.pid, ready.next);
     if pending_plain.contains(&ready.pid) {
         pending_plain.retain(|id| id != &ready.pid);
         session.attach_carrier(ready.pid.clone(), "faketcp".into());
     }
+    session.set_path_destination(&ready.pid, ready.next);
     if let Some(mss) = ready.ft.peer_mss(ready.next).await {
         session.observe_peer_mss(mss);
     }
@@ -2217,7 +2217,8 @@ async fn run_server(
         spawn_metrics_server(mbind, metrics_text.clone()).await;
     }
 
-    let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<(u64, Vec<u8>, mpsc::Sender<Vec<u8>>)>(256);
+    let (tls_in_tx, mut tls_in_rx) =
+        mpsc::channel::<(u64, Vec<u8>, mpsc::Sender<Vec<u8>>, SocketAddr)>(256);
     if transport == "quic" {
         let identity = if let (Some(c), Some(k)) = (cert.as_ref(), key.as_ref()) {
             Some(load_identity(c, k)?)
@@ -2300,7 +2301,7 @@ async fn run_server(
                             while let Some(pkt) = frame_rx.recv().await {
                                 if let Ok(hdr) = SessionHeader::unpack(&pkt) {
                                     if tls_in_tx
-                                        .send((hdr.session_id, pkt, out_tx.clone()))
+                                        .send((hdr.session_id, pkt, out_tx.clone(), peer))
                                         .await
                                         .is_err()
                                     {
@@ -2517,7 +2518,7 @@ async fn run_server(
                     }
                 }
             }
-            Some((sid, pkt, out_tx)) = tls_in_rx.recv() => {
+            Some((sid, pkt, out_tx, peer)) = tls_in_rx.recv() => {
                 let now = mono_secs(origin);
                 if let Ok(hdr) = SessionHeader::unpack(&pkt) {
                     if !sessions.contains_key(&sid) && hdr.msg_type == MsgType::HandshakeInit {
@@ -2549,6 +2550,7 @@ async fn run_server(
                         if !st.session.carriers.contains_key("tls") {
                             st.session.attach_carrier("tls".into(), if transport=="quic"{"quic"}else{"tcp_tls"}.into());
                         }
+                        st.session.set_path_destination("tls", peer);
                         if !st.session.on_packet(&pkt, "tls", now){continue;} st.tls_tx=Some(out_tx);
                         flush_server_session(st, &udp, &server_fakes, &mut text_obfs, tun.as_deref(), target.as_deref(), allow_dial, stream_enabled, now, &fake_camo).await;
                     }
@@ -2953,7 +2955,7 @@ async fn run_client(
         let mut tls_out_tx: Option<mpsc::Sender<Vec<u8>>> = None;
         let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<Vec<u8>>(512);
         if transport == "quic" {
-            tls_out_tx = Some(tokio::select! {
+            let (quic_tx, quic_remote) = tokio::select! {
                 _ = shutdown.recv() => return Ok(()),
                 result = quic::client_with_profile(
                     &server,
@@ -2963,8 +2965,10 @@ async fn run_client(
                     profile.clone(),
                     tls_in_tx.clone(),
                 ) => result?,
-            });
+            };
+            tls_out_tx = Some(quic_tx);
             session.attach_carrier("tls".into(), "quic".into());
+            session.set_path_destination("tls", quic_remote);
         } else if transport == "faketcp" {
             let stack = faketcp_stack.resolve_for_profile(profile.as_ref());
             session.set_faketcp_tcp_options_len(
@@ -3031,6 +3035,7 @@ async fn run_client(
                 ports::resolve_client(&tls_server.clone().unwrap_or_else(|| server.clone())).await?;
             let mut last_err = "TLS connect failed".to_string();
             let mut connected = None;
+            let mut connected_remote = None;
             for remote in remotes {
                 tokio::select! {
                     _ = shutdown.recv() => {
@@ -3054,6 +3059,7 @@ async fn run_client(
                                         match handshake {
                                             Ok(tls) => {
                                                 connected = Some(tls);
+                                                connected_remote = Some(remote);
                                                 break;
                                             }
                                             Err(e) => last_err = e,
@@ -3098,6 +3104,9 @@ async fn run_client(
                 }
             });
             session.attach_carrier("tls".into(), "tcp_tls".into());
+            if let Some(remote) = connected_remote {
+                session.set_path_destination("tls", remote);
+            }
             tls_out_tx = Some(out_tx);
         }
 
@@ -3559,8 +3568,9 @@ async fn run_client(
                                                 profile.clone(),
                                                 tls_in_tx.clone(),
                                             ) => {
-                                                if let Ok(tx) = result {
+                                                if let Ok((tx, connected)) = result {
                                                     tls_out_tx = Some(tx);
+                                                    session.set_path_destination("tls", connected);
                                                 }
                                             }
                                         }
@@ -3584,6 +3594,7 @@ async fn run_client(
                                                 .ok()
                                             } => {
                                                 if let Some(tls) = handshake {
+                                                    session.set_path_destination("tls", remote);
                                                     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(512);
                                                     let (mut rd, mut wr) = tls.split();
                                                     let frame_tx = tls_in_tx.clone();
@@ -3854,6 +3865,7 @@ async fn run_client(
                                                     }
                                                     let fresh = Arc::new(fresh);
                                                     udp_sockets.insert(pid.clone(), fresh.clone());
+                                                    session.set_path_destination(&pid, next);
                                                     let reader = spawn_udp_recv(
                                                         fresh, pid.clone(), udp_in_tx.clone(), client_text_obfs.as_ref()
                                                     );
@@ -3869,6 +3881,8 @@ async fn run_client(
                                         } else if let Err(e) = sock.connect(next).await {
                                             eprintln!("[kaze] DNS update {pid} failed: {e}");
                                             switched = false;
+                                        } else {
+                                            session.set_path_destination(&pid, next);
                                         }
                                     }
                                     let fake_jobs: Vec<(String, SocketAddr)> = fake_remotes

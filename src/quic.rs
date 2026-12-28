@@ -12,7 +12,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 type Output = mpsc::Sender<Vec<u8>>;
-type Incoming = mpsc::Sender<(u64, Vec<u8>, Output)>;
+type Incoming = mpsc::Sender<(u64, Vec<u8>, Output, SocketAddr)>;
 
 const INITIAL_SALT: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
@@ -384,7 +384,7 @@ pub fn serve(
                             out_tx
                         };
                         drop(map);
-                        if tx.send((h.session_id, frame, out_tx)).await.is_err() {
+                        if tx.send((h.session_id, frame, out_tx, peer)).await.is_err() {
                             break;
                         }
                     }
@@ -483,7 +483,9 @@ pub async fn client(
     ca: Option<std::path::PathBuf>,
     tx: Output,
 ) -> Result<Output, String> {
-    client_with_profile(server, name, psk, ca, Arc::new(ChromeProfile), tx).await
+    client_with_profile(server, name, psk, ca, Arc::new(ChromeProfile), tx)
+        .await
+        .map(|(out, _)| out)
 }
 
 pub async fn client_with_profile(
@@ -493,7 +495,7 @@ pub async fn client_with_profile(
     ca: Option<std::path::PathBuf>,
     profile: Arc<dyn HandshakeProfile>,
     tx: Output,
-) -> Result<Output, String> {
+) -> Result<(Output, std::net::SocketAddr), String> {
     let qspec = profile.quic_spec();
     let dcid_len = qspec.dcid_len.clamp(8, 20);
     let scid_len = qspec.scid_len.min(20);
@@ -557,6 +559,7 @@ pub async fn client_with_profile(
         }
     }
     let (sock, dcid) = chosen.ok_or(last)?;
+    let remote = sock.peer_addr().map_err(|e| e.to_string())?;
     let dcid_len = dcid.len();
     let sock = Arc::new(sock);
     eprintln!(
@@ -589,7 +592,7 @@ pub async fn client_with_profile(
             }
         }
     });
-    Ok(out_tx)
+    Ok((out_tx, remote))
 }
 
 #[cfg(test)]
@@ -895,7 +898,7 @@ mod tests {
 
         // Echo server task
         tokio::spawn(async move {
-            while let Some((_sid, frame, out_tx)) = srv_rx.recv().await {
+            while let Some((_sid, frame, out_tx, _)) = srv_rx.recv().await {
                 let _ = out_tx.send(frame).await;
             }
         });
@@ -905,7 +908,7 @@ mod tests {
         for name in ["chrome", "firefox", "safari", "custom-quic"] {
             let prof = reg.resolve(name).unwrap();
             let (cli_tx, mut cli_rx) = mpsc::channel(8);
-            let out = client_with_profile(
+            let (out, _) = client_with_profile(
                 &bind_addr.to_string(),
                 "localhost",
                 psk.clone(),
@@ -1031,7 +1034,7 @@ mod tests {
         )
         .unwrap();
         tokio::spawn(async move {
-            while let Some((_sid, frame, out_tx)) = srv_rx.recv().await {
+            while let Some((_sid, frame, out_tx, _)) = srv_rx.recv().await {
                 let _ = out_tx.send(frame).await;
             }
         });
