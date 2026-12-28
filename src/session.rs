@@ -29,6 +29,7 @@ pub struct CarrierInfo {
     pub path_id: String,
     pub carrier_type: String,
     pub writable: bool,
+    pub ip_header_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -400,6 +401,7 @@ impl KazeSession {
                 path_id: path_id.clone(),
                 carrier_type: carrier_type.clone(),
                 writable: true,
+                ip_header_bytes: self.cfg.mtu.ip_header_bytes,
             },
         );
         self.path_mgr
@@ -761,11 +763,17 @@ impl KazeSession {
         self.faketcp_tcp_options_len = options_len;
     }
 
+    pub fn set_path_destination(&mut self, pid: &str, remote: std::net::SocketAddr) {
+        if let Some(carrier) = self.carriers.get_mut(pid) {
+            carrier.ip_header_bytes = if remote.is_ipv6() { 40 } else { 20 };
+        }
+    }
+
     fn path_encap_overhead(&self, pid: &str) -> usize {
         let Some(carrier) = self.carriers.get(pid) else {
             return 0;
         };
-        let ip_header = self.cfg.mtu.ip_header_bytes;
+        let ip_header = carrier.ip_header_bytes;
         let carrier_header = carrier_overhead_bytes(&carrier.carrier_type).unwrap_or(0);
         match carrier.carrier_type.as_str() {
             "faketcp" => {

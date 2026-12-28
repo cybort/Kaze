@@ -82,6 +82,7 @@ async fn apply_fake_path_ready(
     }
     client_guards.insert(ready.pid.clone(), ready.guard);
     fake_remotes.insert(ready.pid.clone(), ready.next);
+    session.set_path_destination(&ready.pid, ready.next);
     if pending_plain.contains(&ready.pid) {
         pending_plain.retain(|id| id != &ready.pid);
         session.attach_carrier(ready.pid.clone(), "faketcp".into());
@@ -328,6 +329,16 @@ async fn send_refresh_wire(
 // Only schedule encrypted traffic after this connection has passed the
 // server's plain fake-TCP classifier. A secondary must match the session
 // already established on the first responding port.
+fn note_fake_path_destination(
+    session: &mut KazeSession,
+    fake_remotes: &HashMap<String, SocketAddr>,
+    pid: &str,
+) {
+    if let Some(remote) = fake_remotes.get(pid) {
+        session.set_path_destination(pid, *remote);
+    }
+}
+
 fn admit_plain_fake_path(session: &mut KazeSession, pid: &str, packet: &[u8], now: f64) -> bool {
     if session.handshake_complete {
         if !session
@@ -1369,24 +1380,38 @@ fn mbps_to_bps(max_mbps: f64) -> u64 {
     ((max_mbps * 1_000_000.0) as u64).max(1_000_000)
 }
 
+fn env_var_text(key: &str) -> Result<Option<String>, String> {
+    match std::env::var(key) {
+        Ok(raw) if raw.trim().is_empty() => Ok(None),
+        Ok(raw) => Ok(Some(raw)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("invalid {key}: {e}")),
+    }
+}
+
 fn resolve_optional_mbps(
     cli: Option<f64>,
     cli_label: &str,
     env_key: &str,
-    env_raw: Option<&str>,
+    env_raw: Result<Option<&str>, String>,
 ) -> Result<Option<f64>, String> {
     if let Some(value) = cli {
         validate_mbps(value, cli_label)?;
         return Ok(Some(value));
     }
-    match env_raw {
+    match env_raw? {
         Some(raw) if !raw.trim().is_empty() => Ok(Some(parse_mbps_value(raw.trim(), env_key)?)),
         _ => Ok(None),
     }
 }
 
-fn opposite_direction_configured(cli: Option<f64>, env_raw: Option<&str>) -> bool {
-    cli.is_some() || env_raw.is_some_and(|value| !value.trim().is_empty())
+fn opposite_direction_configured(cli: Option<f64>, env_raw: &Result<Option<&str>, String>) -> bool {
+    cli.is_some()
+        || match env_raw {
+            Ok(Some(value)) => !value.trim().is_empty(),
+            Ok(None) => false,
+            Err(_) => true,
+        }
 }
 
 fn resolve_local_tx_mbps(
@@ -1394,13 +1419,13 @@ fn resolve_local_tx_mbps(
     max_mbps: f64,
     max_up_mbps: Option<f64>,
     max_down_mbps: Option<f64>,
-    up_env: Option<&str>,
-    down_env: Option<&str>,
+    up_env: Result<Option<&str>, String>,
+    down_env: Result<Option<&str>, String>,
 ) -> Result<f64, String> {
     validate_mbps(max_mbps, "--max-mbps")?;
     if is_client {
         let up = resolve_optional_mbps(max_up_mbps, "--max-up-mbps", "KAZE_MAX_UP_MBPS", up_env)?;
-        if opposite_direction_configured(max_down_mbps, down_env) {
+        if opposite_direction_configured(max_down_mbps, &down_env) {
             eprintln!(
                 "[kaze] --max-down-mbps / KAZE_MAX_DOWN_MBPS paces server TX only; configure the download cap on the server"
             );
@@ -1413,7 +1438,7 @@ fn resolve_local_tx_mbps(
             "KAZE_MAX_DOWN_MBPS",
             down_env,
         )?;
-        if opposite_direction_configured(max_up_mbps, up_env) {
+        if opposite_direction_configured(max_up_mbps, &up_env) {
             eprintln!(
                 "[kaze] --max-up-mbps / KAZE_MAX_UP_MBPS paces client TX only; configure the upload cap on the client"
             );
@@ -1428,16 +1453,45 @@ fn resolve_local_tx_mbps_from_env(
     max_up_mbps: Option<f64>,
     max_down_mbps: Option<f64>,
 ) -> Result<f64, String> {
-    let up_env = std::env::var("KAZE_MAX_UP_MBPS").ok();
-    let down_env = std::env::var("KAZE_MAX_DOWN_MBPS").ok();
+    let up_env = env_var_text("KAZE_MAX_UP_MBPS");
+    let down_env = env_var_text("KAZE_MAX_DOWN_MBPS");
     resolve_local_tx_mbps(
         is_client,
         max_mbps,
         max_up_mbps,
         max_down_mbps,
-        up_env.as_deref(),
-        down_env.as_deref(),
+        up_env
+            .as_ref()
+            .map(|value| value.as_deref())
+            .map_err(Clone::clone),
+        down_env
+            .as_ref()
+            .map(|value| value.as_deref())
+            .map_err(Clone::clone),
     )
+}
+
+const IDLE_READY_DRAIN_BATCH: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdleReadyDrainDecision {
+    Continue,
+    Commit,
+    Abort,
+}
+
+fn idle_ready_drain_decision(
+    drained: usize,
+    batch: usize,
+    still_idle: bool,
+) -> IdleReadyDrainDecision {
+    if !still_idle {
+        IdleReadyDrainDecision::Abort
+    } else if drained >= batch {
+        IdleReadyDrainDecision::Continue
+    } else {
+        IdleReadyDrainDecision::Commit
+    }
 }
 
 fn resolve_idle_rotate_secs(cli: Option<u64>, env_val: Option<&str>) -> Result<u64, String> {
@@ -2155,6 +2209,7 @@ async fn run_server(
                             continue;
                         }
                         if !st.session.carriers.contains_key(&fake_id){st.session.attach_carrier(fake_id.clone(),"faketcp".into());}
+                        st.session.set_path_destination(&fake_id, peer);
                         if st.session.on_packet(pkt,&fake_id,now){
                             st.path_addrs.insert(fake_id.clone(), (0, peer));
                             if let Some(ft) = server_fakes.get(&fake_id) {
@@ -2261,6 +2316,7 @@ async fn run_server(
                                 st.addr_paths.insert(peer, pid.clone());
                                 st.path_addrs.insert(pid.clone(), peer);
                                 st.session.attach_carrier(pid.clone(), "udp".into());
+                                st.session.set_path_destination(&pid, remote);
                                 pid
                             };
                             if let Some(ref mut tobfs) = text_obfs {
@@ -2700,6 +2756,7 @@ async fn run_client(
                     .map_err(|e| format!("connect {pid} -> {remote}: {e}"))?;
                 let sock = Arc::new(sock);
                 session.attach_carrier(pid.clone(), "udp".into());
+                session.set_path_destination(&pid, remote);
                 udp_sockets.insert(pid.clone(), sock.clone());
 
                 let reader = spawn_udp_recv(sock, pid.clone(), udp_in_tx.clone(), client_text_obfs.as_ref());
@@ -2740,6 +2797,7 @@ async fn run_client(
                 client_guards.insert(pid.clone(), guard);
                 fake_paths.insert(pid.clone(), ft.clone());
                 fake_remotes.insert(pid.clone(), remote);
+                session.set_path_destination(&pid, remote);
                 tokio::select! {
                     _ = shutdown.recv() => return Ok(()),
                     result = ft.connect(remote) => result?,
@@ -2772,6 +2830,7 @@ async fn run_client(
                     initial = path.open_many(&leftover).await?;
                     fake_camo.insert(pid.clone(), path);
                     session.attach_carrier(pid.clone(), "faketcp".into());
+                    session.set_path_destination(&pid, remote);
                 }
                 let handle = spawn_fake_recv(
                     ft.clone(),
@@ -2916,6 +2975,7 @@ async fn run_client(
                         session.on_packet(&pkt, &pid, now)
                     };
                     if accepted {
+                        note_fake_path_destination(&mut session, &fake_remotes, &pid);
                         observe_client_fake_mss(&mut session, &fake_paths, &fake_remotes, &pid).await;
                         if !session.handshake_complete { init_pid = pid.clone(); }
                     }
@@ -3168,12 +3228,154 @@ async fn run_client(
         let mut idle_backoff: HashMap<String, (f64, u32)> = HashMap::new();
         let mut idle_last_rotated: HashMap<String, f64> = HashMap::new();
         let mut idle_rotate_started: Option<(String, f64, f64)> = None;
+        let mut pending_idle_ready: Option<DnsFakeReady> = None;
 
         loop {
             if bench {
                 let elapsed = mono_secs(origin) - bench_start;
                 if elapsed >= bench_seconds + bench_settle {
                     break;
+                }
+            }
+
+            if let Some(ready) = pending_idle_ready.take() {
+                let pid = ready.pid.clone();
+                let now = mono_secs(origin);
+                let mut drained = 0usize;
+                while drained < IDLE_READY_DRAIN_BATCH {
+                    if let Ok((in_pid, in_pkt)) = udp_in_rx.try_recv() {
+                        drained += 1;
+                        let Some(in_pkt) = decode_client_path_packet(
+                            &in_pid,
+                            in_pkt,
+                            &mut sidecar_rx,
+                            client_text_obfs.as_ref(),
+                        ) else {
+                            continue;
+                        };
+                        if pending_plain.contains(&in_pid) {
+                            if admit_plain_fake_path(&mut session, &in_pid, &in_pkt, now) {
+                                pending_plain.retain(|id| id != &in_pid);
+                                note_fake_path_destination(&mut session, &fake_remotes, &in_pid);
+                                observe_client_fake_mss(
+                                    &mut session,
+                                    &fake_paths,
+                                    &fake_remotes,
+                                    &in_pid,
+                                )
+                                .await;
+                            }
+                            continue;
+                        }
+                        if session.on_packet(&in_pkt, &in_pid, now) {
+                            observe_client_fake_mss(
+                                &mut session,
+                                &fake_paths,
+                                &fake_remotes,
+                                &in_pid,
+                            )
+                            .await;
+                        }
+                        drain_client_rx(
+                            &mut session,
+                            tun.as_deref(),
+                            &mut active_streams,
+                            bench,
+                            &mut bench_sent,
+                            &mut bench_rtts_ms,
+                            &mut bench_rx_bytes,
+                            now,
+                        )
+                        .await;
+                        continue;
+                    }
+                    if let Ok(in_pkt) = tls_in_rx.try_recv() {
+                        drained += 1;
+                        session.on_packet(&in_pkt, "tls", now);
+                        drain_client_rx(
+                            &mut session,
+                            tun.as_deref(),
+                            &mut active_streams,
+                            bench,
+                            &mut bench_sent,
+                            &mut bench_rtts_ms,
+                            &mut bench_rx_bytes,
+                            now,
+                        )
+                        .await;
+                        continue;
+                    }
+                    break;
+                }
+                flush_client_outbox(
+                    &mut session,
+                    &udp_sockets,
+                    &fake_paths,
+                    &fake_remotes,
+                    tls_out_tx.as_ref(),
+                    &mut client_text_obfs,
+                    now,
+                    &fake_camo,
+                )
+                .await;
+                let still_idle = idle_rotate_started.as_ref().is_some_and(
+                    |(started_pid, started_rx, started_tx)| {
+                        started_pid == &pid
+                            && idle_rotate_commit_allowed(
+                                now,
+                                *started_rx,
+                                *started_tx,
+                                session.last_user_rx,
+                                session.last_user_tx,
+                                idle_rotate_secs,
+                            )
+                    },
+                );
+                match idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, still_idle) {
+                    IdleReadyDrainDecision::Abort => {
+                        let _ = ready.ft.close_conn(ready.next).await;
+                        drop(ready);
+                        idle_rotate_started = None;
+                    }
+                    IdleReadyDrainDecision::Commit => {
+                        apply_fake_path_ready(
+                            ready,
+                            &mut session,
+                            &mut fake_rx,
+                            &mut fake_paths,
+                            &mut client_guards,
+                            &mut fake_remotes,
+                            &mut pending_plain,
+                            &mut fake_camo,
+                            &udp_in_tx,
+                        )
+                        .await;
+                        idle_backoff.remove(&pid);
+                        idle_last_rotated.insert(pid.clone(), now);
+                        session.send_encrypted(
+                            MsgType::Keepalive,
+                            &[],
+                            &pid,
+                            now,
+                            "keepalive",
+                            false,
+                        );
+                        flush_client_outbox(
+                            &mut session,
+                            &udp_sockets,
+                            &fake_paths,
+                            &fake_remotes,
+                            tls_out_tx.as_ref(),
+                            &mut client_text_obfs,
+                            now,
+                            &fake_camo,
+                        )
+                        .await;
+                        idle_rotate_started = None;
+                    }
+                    IdleReadyDrainDecision::Continue => {
+                        pending_idle_ready = Some(ready);
+                    }
                 }
             }
 
@@ -3195,6 +3397,7 @@ async fn run_client(
                     if pending_plain.contains(&pid) {
                         if admit_plain_fake_path(&mut session, &pid, &pkt, now) {
                             pending_plain.retain(|id| id != &pid);
+                            note_fake_path_destination(&mut session, &fake_remotes, &pid);
                             observe_client_fake_mss(&mut session, &fake_paths, &fake_remotes, &pid).await;
                         }
                         continue;
@@ -3388,111 +3591,13 @@ async fn run_client(
                 Some(msg) = idle_rx.recv() => {
                     match msg {
                         DnsFakeMsg::Ready(ready) => {
-                            let pid = ready.pid.clone();
-                            let now = mono_secs(origin);
-                            while let Ok((in_pid, in_pkt)) = udp_in_rx.try_recv() {
-                                let Some(in_pkt) = decode_client_path_packet(
-                                    &in_pid,
-                                    in_pkt,
-                                    &mut sidecar_rx,
-                                    client_text_obfs.as_ref(),
-                                ) else {
-                                    continue;
-                                };
-                                if pending_plain.contains(&in_pid) {
-                                    if admit_plain_fake_path(&mut session, &in_pid, &in_pkt, now) {
-                                        pending_plain.retain(|id| id != &in_pid);
-                                        observe_client_fake_mss(
-                                            &mut session,
-                                            &fake_paths,
-                                            &fake_remotes,
-                                            &in_pid,
-                                        )
-                                        .await;
-                                    }
-                                    continue;
-                                }
-                                if session.on_packet(&in_pkt, &in_pid, now) {
-                                    observe_client_fake_mss(
-                                        &mut session,
-                                        &fake_paths,
-                                        &fake_remotes,
-                                        &in_pid,
-                                    )
-                                    .await;
-                                }
-                                drain_client_rx(
-                                    &mut session,
-                                    tun.as_deref(),
-                                    &mut active_streams,
-                                    bench,
-                                    &mut bench_sent,
-                                    &mut bench_rtts_ms,
-                                    &mut bench_rx_bytes,
-                                    now,
-                                )
-                                .await;
-                            }
-                            while let Ok(in_pkt) = tls_in_rx.try_recv() {
-                                session.on_packet(&in_pkt, "tls", now);
-                                drain_client_rx(
-                                    &mut session,
-                                    tun.as_deref(),
-                                    &mut active_streams,
-                                    bench,
-                                    &mut bench_sent,
-                                    &mut bench_rtts_ms,
-                                    &mut bench_rx_bytes,
-                                    now,
-                                )
-                                .await;
-                            }
-                            let still_idle = idle_rotate_started.as_ref().is_some_and(
-                                |(started_pid, started_rx, started_tx)| {
-                                    started_pid == &pid
-                                        && idle_rotate_commit_allowed(
-                                            now,
-                                            *started_rx,
-                                            *started_tx,
-                                            session.last_user_rx,
-                                            session.last_user_tx,
-                                            idle_rotate_secs,
-                                        )
-                                },
-                            );
-                            if !still_idle {
-                                let _ = ready.ft.close_conn(ready.next).await;
-                                drop(ready);
-                            } else {
-                                apply_fake_path_ready(
-                                    ready,
-                                    &mut session,
-                                    &mut fake_rx,
-                                    &mut fake_paths,
-                                    &mut client_guards,
-                                    &mut fake_remotes,
-                                    &mut pending_plain,
-                                    &mut fake_camo,
-                                    &udp_in_tx,
-                                )
-                                .await;
-                                idle_backoff.remove(&pid);
-                                idle_last_rotated.insert(pid.clone(), now);
-                                session.send_encrypted(
-                                    MsgType::Keepalive,
-                                    &[],
-                                    &pid,
-                                    now,
-                                    "keepalive",
-                                    false,
-                                );
-                                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now, &fake_camo).await;
-                            }
-                            idle_rotate_started = None;
+                            pending_idle_ready = Some(ready);
                         }
                         DnsFakeMsg::Done { switched, .. } => {
                             if let Some(worker) = idle_worker.take() { let _ = worker.await; }
-                            idle_rotate_started = None;
+                            if pending_idle_ready.is_none() {
+                                idle_rotate_started = None;
+                            }
                             let _ = switched;
                         }
                         DnsFakeMsg::IdleFailed { pid } => {
@@ -4658,19 +4763,19 @@ mod cli_tests {
     #[test]
     fn directional_bandwidth_precedence_and_validation() {
         assert_eq!(
-            resolve_local_tx_mbps(true, 200.0, Some(40.0), None, None, None).unwrap(),
+            resolve_local_tx_mbps(true, 200.0, Some(40.0), None, Ok(None), Ok(None)).unwrap(),
             40.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(false, 200.0, None, Some(25.0), None, None).unwrap(),
+            resolve_local_tx_mbps(false, 200.0, None, Some(25.0), Ok(None), Ok(None)).unwrap(),
             25.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(true, 80.0, None, Some(10.0), None, None).unwrap(),
+            resolve_local_tx_mbps(true, 80.0, None, Some(10.0), Ok(None), Ok(None)).unwrap(),
             80.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(false, 80.0, Some(10.0), None, None, None).unwrap(),
+            resolve_local_tx_mbps(false, 80.0, Some(10.0), None, Ok(None), Ok(None)).unwrap(),
             80.0
         );
         assert!(validate_mbps(f64::NAN, "--max-mbps").is_err());
@@ -4698,26 +4803,129 @@ mod cli_tests {
         }
 
         assert_eq!(
-            resolve_local_tx_mbps(true, 200.0, None, None, Some("33"), None).unwrap(),
+            resolve_local_tx_mbps(true, 200.0, None, None, Ok(Some("33")), Ok(None)).unwrap(),
             33.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(true, 200.0, Some(12.0), None, Some("33"), None).unwrap(),
+            resolve_local_tx_mbps(true, 200.0, Some(12.0), None, Ok(Some("33")), Ok(None)).unwrap(),
             12.0
         );
-        assert!(resolve_local_tx_mbps(true, 200.0, None, None, Some("nan"), None).is_err());
-        assert!(resolve_local_tx_mbps(false, 200.0, None, None, None, Some("inf")).is_err());
+        assert!(resolve_local_tx_mbps(true, 200.0, None, None, Ok(Some("nan")), Ok(None)).is_err());
+        assert!(
+            resolve_local_tx_mbps(false, 200.0, None, None, Ok(None), Ok(Some("inf"))).is_err()
+        );
     }
 
     #[test]
     fn opposite_direction_invalid_bandwidth_does_not_abort_startup() {
         assert_eq!(
-            resolve_local_tx_mbps(true, 200.0, Some(12.0), None, None, Some("invalid")).unwrap(),
+            resolve_local_tx_mbps(true, 200.0, Some(12.0), None, Ok(None), Ok(Some("invalid")))
+                .unwrap(),
             12.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(false, 200.0, None, Some(9.0), Some("invalid"), None).unwrap(),
+            resolve_local_tx_mbps(false, 200.0, None, Some(9.0), Ok(Some("invalid")), Ok(None))
+                .unwrap(),
             9.0
+        );
+    }
+
+    #[test]
+    fn local_bandwidth_invalid_unicode_errors_unless_cli_overrides() {
+        let bad = Err("invalid KAZE_MAX_UP_MBPS: invalid unicode".to_string());
+        assert!(resolve_local_tx_mbps(true, 200.0, None, None, bad.clone(), Ok(None)).is_err());
+        assert_eq!(
+            resolve_local_tx_mbps(true, 200.0, Some(12.0), None, bad, Ok(None)).unwrap(),
+            12.0
+        );
+        assert_eq!(
+            resolve_local_tx_mbps(
+                true,
+                200.0,
+                Some(12.0),
+                None,
+                Ok(None),
+                Err("invalid KAZE_MAX_DOWN_MBPS: invalid unicode".to_string()),
+            )
+            .unwrap(),
+            12.0
+        );
+        let bad_down = Err("invalid KAZE_MAX_DOWN_MBPS: invalid unicode".to_string());
+        assert!(
+            resolve_local_tx_mbps(false, 200.0, None, None, Ok(None), bad_down.clone()).is_err()
+        );
+        assert_eq!(
+            resolve_local_tx_mbps(false, 200.0, None, Some(9.0), Ok(None), bad_down).unwrap(),
+            9.0
+        );
+        assert_eq!(
+            resolve_local_tx_mbps(
+                false,
+                200.0,
+                None,
+                Some(9.0),
+                Err("invalid KAZE_MAX_UP_MBPS: invalid unicode".to_string()),
+                Ok(None),
+            )
+            .unwrap(),
+            9.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_bandwidth_env_not_unicode_is_rejected_from_os_string() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = OsString::from_vec(b"12\xff".to_vec());
+        let err = raw
+            .into_string()
+            .map(|_| None)
+            .map_err(|e| format!("invalid KAZE_MAX_UP_MBPS: {e:?}"));
+        assert!(resolve_local_tx_mbps(true, 200.0, None, None, err, Ok(None)).is_err());
+    }
+
+    #[test]
+    fn idle_ready_bounded_drain_yields_until_queue_empties() {
+        assert_eq!(
+            idle_ready_drain_decision(IDLE_READY_DRAIN_BATCH, IDLE_READY_DRAIN_BATCH, true),
+            IdleReadyDrainDecision::Continue
+        );
+        assert_eq!(
+            idle_ready_drain_decision(3, IDLE_READY_DRAIN_BATCH, true),
+            IdleReadyDrainDecision::Commit
+        );
+        assert_eq!(
+            idle_ready_drain_decision(3, IDLE_READY_DRAIN_BATCH, false),
+            IdleReadyDrainDecision::Abort
+        );
+        assert_eq!(
+            idle_ready_drain_decision(IDLE_READY_DRAIN_BATCH, IDLE_READY_DRAIN_BATCH, false),
+            IdleReadyDrainDecision::Abort
+        );
+    }
+
+    #[tokio::test]
+    async fn idle_ready_continuous_inbound_does_not_drain_unbounded() {
+        let (tx, mut rx) = mpsc::channel::<u8>(64);
+        for i in 0..40u8 {
+            tx.send(i).await.unwrap();
+        }
+        let mut drained = 0usize;
+        while drained < IDLE_READY_DRAIN_BATCH {
+            if rx.try_recv().is_ok() {
+                drained += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(drained, IDLE_READY_DRAIN_BATCH);
+        assert!(
+            rx.try_recv().is_ok(),
+            "bounded drain must leave remaining frames queued for the event loop"
+        );
+        assert_eq!(
+            idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, true),
+            IdleReadyDrainDecision::Continue
         );
     }
 

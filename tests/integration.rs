@@ -1643,6 +1643,52 @@ fn path_overhead_follows_destination_carrier_not_active_budget() {
 }
 
 #[test]
+fn path_overhead_tracks_ipv4_and_ipv6_header_after_destination_update() {
+    let cfg = KazeConfig::new(test_psk()).unwrap();
+    let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+    let mut server = KazeSession::new(false, cfg, Some(client.session_id), cap::ALL, true, None);
+    client.attach_carrier("fake-0".into(), "faketcp".into());
+    server.attach_carrier("fake-0".into(), "faketcp".into());
+    client.send_hello("fake-0", 10.0);
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.01);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.02);
+    }
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.03);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.04);
+    }
+    client.outbox.clear();
+    client.set_faketcp_tcp_options_len(12);
+
+    let charge = |session: &mut KazeSession| {
+        session.outbox.clear();
+        let before = session.metrics.wire_bytes_sent;
+        session.send_encrypted(
+            kaze::wire::MsgType::Keepalive,
+            &[],
+            "fake-0",
+            20.0,
+            "keepalive",
+            false,
+        );
+        session.metrics.wire_bytes_sent - before
+    };
+
+    client.set_path_destination("fake-0", "127.0.0.1:9000".parse().unwrap());
+    let v4 = charge(&mut client);
+    client.set_path_destination("fake-0", "[::1]:9000".parse().unwrap());
+    let v6 = charge(&mut client);
+    assert_eq!(v6, v4 + 20);
+    client.set_path_destination("fake-0", "127.0.0.1:9000".parse().unwrap());
+    assert_eq!(charge(&mut client), v4);
+}
+
+#[test]
 fn path_init_does_not_advance_user_activity() {
     let (mut client, _) = make_pair();
     client.attach_carrier("fake-1".into(), "faketcp".into());
