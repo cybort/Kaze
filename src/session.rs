@@ -15,7 +15,7 @@ use crate::crypto::{
 };
 use crate::fec::{FecAdaptiveController, FecGroupBuffer, ReedSolomonCodec};
 use crate::metrics::DiagnosticsRegistry;
-use crate::mtu::{MtuBudget, PadOrSplit, SizeBlackholeProber};
+use crate::mtu::{carrier_overhead_bytes, MtuBudget, PadOrSplit, SizeBlackholeProber};
 use crate::wire::{
     cap, BearerHeader, FecHeader, MsgType, SessionHeader, BEARER_HEADER_SIZE, FEC_HEADER_SIZE,
     SESSION_HEADER_SIZE,
@@ -121,8 +121,6 @@ struct BindingState {
     last_sent: f64,
 }
 
-const FAILOVER_PROBE: &[u8] = b"failover";
-
 fn counts_as_user_activity(msg_type: MsgType, category: &str) -> bool {
     if matches!(category, "keepalive" | "probe") {
         return false;
@@ -184,6 +182,8 @@ pub struct KazeSession {
     pub resume_ctrl: CarefulResumeController,
     pub memory_store: PathMemoryStore,
     pub mtu_budget: MtuBudget,
+    /// Established fake-TCP option bytes (Linux/macOS timestamps are 12).
+    pub faketcp_tcp_options_len: usize,
     pub prober: SizeBlackholeProber,
     pub peer_mss: Option<u16>,
     consecutive_blackholes: usize,
@@ -358,6 +358,7 @@ impl KazeSession {
             resume_ctrl,
             memory_store: memory,
             mtu_budget,
+            faketcp_tcp_options_len: 12,
             prober,
             peer_mss: None,
             consecutive_blackholes: 0,
@@ -756,19 +757,34 @@ impl KazeSession {
         }
     }
 
+    pub fn set_faketcp_tcp_options_len(&mut self, options_len: usize) {
+        self.faketcp_tcp_options_len = options_len;
+    }
+
     fn path_encap_overhead(&self, pid: &str) -> usize {
         let Some(carrier) = self.carriers.get(pid) else {
             return 0;
         };
+        let ip_header = self.cfg.mtu.ip_header_bytes;
+        let carrier_header = carrier_overhead_bytes(&carrier.carrier_type).unwrap_or(0);
         match carrier.carrier_type.as_str() {
             "faketcp" => {
-                self.mtu_budget.ip_header
-                    + self.mtu_budget.carrier_header
-                    + self.mtu_budget.tls_reserve
+                let tls = if self.cfg.mtu.faketcp_tls_camouflage {
+                    crate::tls13::CAMOUFLAGE_TLS_RESERVE
+                } else {
+                    0
+                };
+                ip_header + carrier_header + self.faketcp_tcp_options_len + tls
             }
-            "udp" => self.mtu_budget.ip_header + self.mtu_budget.carrier_header,
-            _ => self.mtu_budget.tls_reserve,
+            "udp" | "quic" | "tcp_tls" => ip_header + carrier_header,
+            _ => ip_header + carrier_header,
         }
+    }
+
+    /// Send a path-local keepalive used by automatic failover. This is control
+    /// traffic and does not advance the idle-rotation activity clock.
+    pub fn send_path_keepalive(&mut self, pid: &str, now: f64) {
+        self.send_encrypted(MsgType::Keepalive, &[], pid, now, "keepalive", false);
     }
 
     fn send_plain(&mut self, data: Vec<u8>, pid: &str, now: f64) {
@@ -963,15 +979,6 @@ impl KazeSession {
     // ------------------------------------------------------------------
     pub fn send_datagram(&mut self, payload: &[u8], now: f64, path_id: Option<&str>) -> bool {
         self.send_datagram_category(payload, now, path_id, "payload")
-    }
-
-    pub fn send_background_datagram(
-        &mut self,
-        payload: &[u8],
-        now: f64,
-        path_id: Option<&str>,
-    ) -> bool {
-        self.send_datagram_category(payload, now, path_id, "probe")
     }
 
     fn send_datagram_category(
@@ -1390,7 +1397,7 @@ impl KazeSession {
             return Err("data before handshake complete");
         }
         self.last_rx = now;
-        let mut user_rx = counts_as_user_activity(h.msg_type, "");
+        let user_rx = counts_as_user_activity(h.msg_type, "");
         if h.epoch == self.epoch {
             self.binding = None;
         }
@@ -1427,14 +1434,6 @@ impl KazeSession {
                             now,
                             h.msg_type == MsgType::HarqRepair,
                         )?;
-                        if h.msg_type == MsgType::DataDatagram
-                            && self
-                                .delivered_datagrams
-                                .back()
-                                .is_some_and(|payload| payload.as_slice() == FAILOVER_PROBE)
-                        {
-                            user_rx = false;
-                        }
                         if seq_n != 0 {
                             self.observe_path_seq(pid, seq_n, now);
                         }

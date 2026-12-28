@@ -359,22 +359,32 @@ fn spawn_fake_recv(
                 return;
             }
         }
-        while let Ok((_, pkt)) = ft.recv_frame().await {
-            if let Some(path) = camo_path.as_ref() {
-                match path.open(&pkt).await {
-                    Ok(frames) => {
-                        for frame in frames {
-                            if tx.send((pid.clone(), frame)).await.is_err() {
-                                return;
+        loop {
+            tokio::select! {
+                frame = ft.recv_frame() => {
+                    let Ok((_, pkt)) = frame else { break };
+                    let _ = ft.take_closed_with_reason();
+                    if let Some(path) = camo_path.as_ref() {
+                        match path.open(&pkt).await {
+                            Ok(frames) => {
+                                for frame in frames {
+                                    if tx.send((pid.clone(), frame)).await.is_err() {
+                                        return;
+                                    }
+                                }
                             }
+                            Err(_) => continue,
                         }
+                    } else if tx.send((pid.clone(), pkt)).await.is_err() {
+                        break;
                     }
-                    Err(_) => continue,
                 }
-            } else if tx.send((pid.clone(), pkt)).await.is_err() {
-                break;
+                _ = ft.wait_closed() => {
+                    let _ = ft.take_closed_with_reason();
+                }
             }
         }
+        let _ = ft.take_closed_with_reason();
     })
 }
 
@@ -1363,23 +1373,20 @@ fn resolve_optional_mbps(
     cli: Option<f64>,
     cli_label: &str,
     env_key: &str,
+    env_raw: Option<&str>,
 ) -> Result<Option<f64>, String> {
     if let Some(value) = cli {
         validate_mbps(value, cli_label)?;
         return Ok(Some(value));
     }
-    match std::env::var(env_key) {
-        Ok(raw) if !raw.trim().is_empty() => Ok(Some(parse_mbps_value(raw.trim(), env_key)?)),
-        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(e) => Err(format!("invalid {env_key}: {e}")),
+    match env_raw {
+        Some(raw) if !raw.trim().is_empty() => Ok(Some(parse_mbps_value(raw.trim(), env_key)?)),
+        _ => Ok(None),
     }
 }
 
-fn opposite_direction_configured(cli: Option<f64>, env_key: &str) -> bool {
-    cli.is_some()
-        || std::env::var(env_key)
-            .ok()
-            .is_some_and(|value| !value.trim().is_empty())
+fn opposite_direction_configured(cli: Option<f64>, env_raw: Option<&str>) -> bool {
+    cli.is_some() || env_raw.is_some_and(|value| !value.trim().is_empty())
 }
 
 fn resolve_local_tx_mbps(
@@ -1387,25 +1394,50 @@ fn resolve_local_tx_mbps(
     max_mbps: f64,
     max_up_mbps: Option<f64>,
     max_down_mbps: Option<f64>,
+    up_env: Option<&str>,
+    down_env: Option<&str>,
 ) -> Result<f64, String> {
     validate_mbps(max_mbps, "--max-mbps")?;
     if is_client {
-        let up = resolve_optional_mbps(max_up_mbps, "--max-up-mbps", "KAZE_MAX_UP_MBPS")?;
-        if opposite_direction_configured(max_down_mbps, "KAZE_MAX_DOWN_MBPS") {
+        let up = resolve_optional_mbps(max_up_mbps, "--max-up-mbps", "KAZE_MAX_UP_MBPS", up_env)?;
+        if opposite_direction_configured(max_down_mbps, down_env) {
             eprintln!(
                 "[kaze] --max-down-mbps / KAZE_MAX_DOWN_MBPS paces server TX only; configure the download cap on the server"
             );
         }
         Ok(up.unwrap_or(max_mbps))
     } else {
-        let down = resolve_optional_mbps(max_down_mbps, "--max-down-mbps", "KAZE_MAX_DOWN_MBPS")?;
-        if opposite_direction_configured(max_up_mbps, "KAZE_MAX_UP_MBPS") {
+        let down = resolve_optional_mbps(
+            max_down_mbps,
+            "--max-down-mbps",
+            "KAZE_MAX_DOWN_MBPS",
+            down_env,
+        )?;
+        if opposite_direction_configured(max_up_mbps, up_env) {
             eprintln!(
                 "[kaze] --max-up-mbps / KAZE_MAX_UP_MBPS paces client TX only; configure the upload cap on the client"
             );
         }
         Ok(down.unwrap_or(max_mbps))
     }
+}
+
+fn resolve_local_tx_mbps_from_env(
+    is_client: bool,
+    max_mbps: f64,
+    max_up_mbps: Option<f64>,
+    max_down_mbps: Option<f64>,
+) -> Result<f64, String> {
+    let up_env = std::env::var("KAZE_MAX_UP_MBPS").ok();
+    let down_env = std::env::var("KAZE_MAX_DOWN_MBPS").ok();
+    resolve_local_tx_mbps(
+        is_client,
+        max_mbps,
+        max_up_mbps,
+        max_down_mbps,
+        up_env.as_deref(),
+        down_env.as_deref(),
+    )
 }
 
 fn resolve_idle_rotate_secs(cli: Option<u64>, env_val: Option<&str>) -> Result<u64, String> {
@@ -1858,6 +1890,11 @@ async fn run_server(
         cfg.carrier.allow_faketcp = true;
         cfg.mtu.faketcp_tls_camouflage = camouflage.enabled();
     }
+    let server_faketcp_options_len = if transport == "faketcp" {
+        kaze::faketcp::established_options_for_stack(faketcp_stack.resolve_for_server(), 0, 0).len()
+    } else {
+        0
+    };
     let mut server_fakes: HashMap<String, Arc<kaze::faketcp::FakeTcp>> = HashMap::new();
     let mut _firewall_guard = kaze::firewall::FirewallGuard::inactive();
     let (fake_tx, mut fake_rx) = mpsc::channel::<(String, SocketAddr, Vec<u8>)>(512);
@@ -2082,7 +2119,8 @@ async fn run_server(
                     if !sessions.contains_key(&sid) && h.msg_type==MsgType::HandshakeInit {
                         if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,pkt){continue;}
                         let (ev_tx, ev_rx)=mpsc::channel(256);
-                        let sess=KazeSession::try_new(false,cfg.clone(),Some(sid),cap::ALL,true,None)?;
+                        let mut sess=KazeSession::try_new(false,cfg.clone(),Some(sid),cap::ALL,true,None)?;
+                        sess.set_faketcp_tcp_options_len(server_faketcp_options_len);
                         sessions.insert(sid, ServerSessionState {
                             session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                             path_addrs: HashMap::new(),
@@ -2193,7 +2231,7 @@ async fn run_server(
                         if !sessions.contains_key(&sid) && hdr.msg_type == MsgType::HandshakeInit {
                             if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,&pkt){continue;}
                             let (ev_tx, ev_rx) = mpsc::channel(256);
-                            let sess = KazeSession::try_new(
+                            let mut sess = KazeSession::try_new(
                                 false,
                                 cfg.clone(),
                                 Some(sid),
@@ -2201,6 +2239,7 @@ async fn run_server(
                                 false,
                                 None,
                             )?;
+                            sess.set_faketcp_tcp_options_len(server_faketcp_options_len);
                             sessions.insert(sid, ServerSessionState {
                                 session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                                 path_addrs: HashMap::new(),
@@ -2248,7 +2287,7 @@ async fn run_server(
                     if !sessions.contains_key(&sid) && hdr.msg_type == MsgType::HandshakeInit {
                             if sessions.len()>=if tun.is_some(){1}else{256} || !authenticated_init(&cfg,&pkt){continue;}
                         let (ev_tx, ev_rx) = mpsc::channel(256);
-                        let sess = KazeSession::try_new(
+                        let mut sess = KazeSession::try_new(
                             false,
                             cfg.clone(),
                             Some(sid),
@@ -2256,6 +2295,7 @@ async fn run_server(
                             false,
                             None,
                         )?;
+                        sess.set_faketcp_tcp_options_len(server_faketcp_options_len);
                         sessions.insert(sid, ServerSessionState {
                             session: sess,backend:backend.clone(), pending:Dispatch::default(),outbound_ip,created:now,
                             path_addrs: HashMap::new(),
@@ -2690,6 +2730,9 @@ async fn run_client(
             session.attach_carrier("tls".into(), "quic".into());
         } else if transport == "faketcp" {
             let stack = faketcp_stack.resolve_for_profile(profile.as_ref());
+            session.set_faketcp_tcp_options_len(
+                kaze::faketcp::established_options_for_stack(stack, 0, 0).len(),
+            );
             let remotes = ports::resolve_client(&server).await?;
             for (i, remote) in remotes.iter().copied().enumerate() {
                 let (ft, guard) = bind_client_fake(remote, stack, auto_firewall).await?;
@@ -3291,7 +3334,7 @@ async fn run_client(
                         } else if !candidates.is_empty() {
                             retry = retry.wrapping_add(1);
                             let next = candidates[retry % candidates.len()].clone();
-                            session.send_background_datagram(b"failover", now, Some(&next));
+                            session.send_path_keepalive(&next, now);
                             session.metrics.record_loop_trigger("path", "port_failover");
                         }
                     }
@@ -3347,6 +3390,63 @@ async fn run_client(
                         DnsFakeMsg::Ready(ready) => {
                             let pid = ready.pid.clone();
                             let now = mono_secs(origin);
+                            while let Ok((in_pid, in_pkt)) = udp_in_rx.try_recv() {
+                                let Some(in_pkt) = decode_client_path_packet(
+                                    &in_pid,
+                                    in_pkt,
+                                    &mut sidecar_rx,
+                                    client_text_obfs.as_ref(),
+                                ) else {
+                                    continue;
+                                };
+                                if pending_plain.contains(&in_pid) {
+                                    if admit_plain_fake_path(&mut session, &in_pid, &in_pkt, now) {
+                                        pending_plain.retain(|id| id != &in_pid);
+                                        observe_client_fake_mss(
+                                            &mut session,
+                                            &fake_paths,
+                                            &fake_remotes,
+                                            &in_pid,
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
+                                if session.on_packet(&in_pkt, &in_pid, now) {
+                                    observe_client_fake_mss(
+                                        &mut session,
+                                        &fake_paths,
+                                        &fake_remotes,
+                                        &in_pid,
+                                    )
+                                    .await;
+                                }
+                                drain_client_rx(
+                                    &mut session,
+                                    tun.as_deref(),
+                                    &mut active_streams,
+                                    bench,
+                                    &mut bench_sent,
+                                    &mut bench_rtts_ms,
+                                    &mut bench_rx_bytes,
+                                    now,
+                                )
+                                .await;
+                            }
+                            while let Ok(in_pkt) = tls_in_rx.try_recv() {
+                                session.on_packet(&in_pkt, "tls", now);
+                                drain_client_rx(
+                                    &mut session,
+                                    tun.as_deref(),
+                                    &mut active_streams,
+                                    bench,
+                                    &mut bench_sent,
+                                    &mut bench_rtts_ms,
+                                    &mut bench_rx_bytes,
+                                    now,
+                                )
+                                .await;
+                            }
                             let still_idle = idle_rotate_started.as_ref().is_some_and(
                                 |(started_pid, started_rx, started_tx)| {
                                     started_pid == &pid
@@ -3933,7 +4033,7 @@ async fn main() {
                 resolve_faketcp_stack_arg(faketcp_stack, env_stack.as_deref()),
                 resolve_faketcp_camouflage_arg(faketcp_camouflage, env_camo.as_deref()),
                 resolve_outbound_interface(outbound_interface, outbound_ip),
-                resolve_local_tx_mbps(false, max_mbps, max_up_mbps, max_down_mbps),
+                resolve_local_tx_mbps_from_env(false, max_mbps, max_up_mbps, max_down_mbps),
             ) {
                 (
                     Ok(psk_bytes),
@@ -4041,7 +4141,7 @@ async fn main() {
                 resolve_faketcp_camouflage_arg(faketcp_camouflage, env_camo.as_deref()),
                 resolve_dns_refresh_secs(dns_refresh_secs, env_dns.as_deref()),
                 resolve_outbound_interface(outbound_interface, None),
-                resolve_local_tx_mbps(true, max_mbps, max_up_mbps, max_down_mbps),
+                resolve_local_tx_mbps_from_env(true, max_mbps, max_up_mbps, max_down_mbps),
                 resolve_idle_rotate_secs(idle_rotate_secs, env_idle.as_deref()),
             ) {
                 (
@@ -4558,19 +4658,19 @@ mod cli_tests {
     #[test]
     fn directional_bandwidth_precedence_and_validation() {
         assert_eq!(
-            resolve_local_tx_mbps(true, 200.0, Some(40.0), None).unwrap(),
+            resolve_local_tx_mbps(true, 200.0, Some(40.0), None, None, None).unwrap(),
             40.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(false, 200.0, None, Some(25.0)).unwrap(),
+            resolve_local_tx_mbps(false, 200.0, None, Some(25.0), None, None).unwrap(),
             25.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(true, 80.0, None, Some(10.0)).unwrap(),
+            resolve_local_tx_mbps(true, 80.0, None, Some(10.0), None, None).unwrap(),
             80.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(false, 80.0, Some(10.0), None).unwrap(),
+            resolve_local_tx_mbps(false, 80.0, Some(10.0), None, None, None).unwrap(),
             80.0
         );
         assert!(validate_mbps(f64::NAN, "--max-mbps").is_err());
@@ -4597,38 +4697,121 @@ mod cli_tests {
             _ => panic!("expected Client"),
         }
 
-        std::env::set_var("KAZE_MAX_UP_MBPS", "33");
         assert_eq!(
-            resolve_local_tx_mbps(true, 200.0, None, None).unwrap(),
+            resolve_local_tx_mbps(true, 200.0, None, None, Some("33"), None).unwrap(),
             33.0
         );
         assert_eq!(
-            resolve_local_tx_mbps(true, 200.0, Some(12.0), None).unwrap(),
+            resolve_local_tx_mbps(true, 200.0, Some(12.0), None, Some("33"), None).unwrap(),
             12.0
         );
-        std::env::set_var("KAZE_MAX_UP_MBPS", "nan");
-        assert!(resolve_local_tx_mbps(true, 200.0, None, None).is_err());
-        std::env::remove_var("KAZE_MAX_UP_MBPS");
-        std::env::set_var("KAZE_MAX_DOWN_MBPS", "inf");
-        assert!(resolve_local_tx_mbps(false, 200.0, None, None).is_err());
-        std::env::remove_var("KAZE_MAX_DOWN_MBPS");
+        assert!(resolve_local_tx_mbps(true, 200.0, None, None, Some("nan"), None).is_err());
+        assert!(resolve_local_tx_mbps(false, 200.0, None, None, None, Some("inf")).is_err());
     }
 
     #[test]
     fn opposite_direction_invalid_bandwidth_does_not_abort_startup() {
-        std::env::set_var("KAZE_MAX_DOWN_MBPS", "invalid");
         assert_eq!(
-            resolve_local_tx_mbps(true, 200.0, Some(12.0), None).unwrap(),
+            resolve_local_tx_mbps(true, 200.0, Some(12.0), None, None, Some("invalid")).unwrap(),
             12.0
         );
-        std::env::remove_var("KAZE_MAX_DOWN_MBPS");
-
-        std::env::set_var("KAZE_MAX_UP_MBPS", "invalid");
         assert_eq!(
-            resolve_local_tx_mbps(false, 200.0, None, Some(9.0)).unwrap(),
+            resolve_local_tx_mbps(false, 200.0, None, Some(9.0), Some("invalid"), None).unwrap(),
             9.0
         );
-        std::env::remove_var("KAZE_MAX_UP_MBPS");
+    }
+
+    #[test]
+    fn idle_rotation_input_before_ready_blocks_commit() {
+        let mut cfg = KazeConfig::new(vec![9; 32]).unwrap();
+        cfg.path.max_retries = 1;
+        let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+        let mut server = KazeSession::new(false, cfg, Some(1), cap::ALL, true, None);
+        client.attach_carrier("udp-0".into(), "udp".into());
+        server.attach_carrier("udp-0".into(), "udp".into());
+        client.send_hello("udp-0", 10.0);
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 10.01);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 10.02);
+        }
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 10.03);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 10.04);
+        }
+        let started_rx = client.last_user_rx;
+        let started_tx = client.last_user_tx;
+        assert!(idle_rotate_commit_allowed(
+            41.0,
+            started_rx,
+            started_tx,
+            client.last_user_rx,
+            client.last_user_tx,
+            30
+        ));
+        assert!(server.send_datagram(b"user-before-ready", 40.5, None));
+        for (pid, pkt) in server.outbox.drain(..) {
+            client.on_packet(&pkt, &pid, 40.51);
+        }
+        assert!(!idle_rotate_commit_allowed(
+            41.0,
+            started_rx,
+            started_tx,
+            client.last_user_rx,
+            client.last_user_tx,
+            30
+        ));
+    }
+
+    #[test]
+    fn idle_rotation_ready_before_queued_input_blocks_commit() {
+        let mut cfg = KazeConfig::new(vec![9; 32]).unwrap();
+        cfg.path.max_retries = 1;
+        let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+        let mut server = KazeSession::new(false, cfg, Some(1), cap::ALL, true, None);
+        client.attach_carrier("udp-0".into(), "udp".into());
+        server.attach_carrier("udp-0".into(), "udp".into());
+        client.send_hello("udp-0", 10.0);
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 10.01);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 10.02);
+        }
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 10.03);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 10.04);
+        }
+        let started_rx = client.last_user_rx;
+        let started_tx = client.last_user_tx;
+        assert!(idle_rotate_commit_allowed(
+            41.0,
+            started_rx,
+            started_tx,
+            client.last_user_rx,
+            client.last_user_tx,
+            30
+        ));
+        // Ready is observed first, then the already-queued user frame is dispatched
+        // before the commit decision.
+        assert!(server.send_datagram(b"queued-user", 40.5, None));
+        let queued: Vec<_> = server.outbox.drain(..).collect();
+        for (pid, pkt) in queued {
+            client.on_packet(&pkt, &pid, 40.51);
+        }
+        assert!(!idle_rotate_commit_allowed(
+            41.0,
+            started_rx,
+            started_tx,
+            client.last_user_rx,
+            client.last_user_tx,
+            30
+        ));
     }
 
     #[test]

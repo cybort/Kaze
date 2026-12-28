@@ -1358,7 +1358,7 @@ impl FakeTcp {
             if pkt.flags & TCP_FIN != 0 {
                 let mut replies: Vec<TcpPacket> = Vec::new();
                 let mut delivered: Option<(SocketAddr, Vec<u8>)> = None;
-                let mut pending_passive_fin: Option<(SocketAddr, TcpPacket, u32)> = None;
+                let mut pending_passive_fin: Option<(SocketAddr, TcpPacket, u32, u64)> = None;
                 let mut closed_peer: Option<(SocketAddr, u64)> = None;
                 {
                     let mut conns = self.conns.lock().await;
@@ -1451,6 +1451,7 @@ impl FakeTcp {
                                                 ipv6: pkt.ipv6,
                                             },
                                             fin_seq,
+                                            conn.generation,
                                         ));
                                     }
                                     State::FinWait1 | State::LastAck | State::SynSent => {
@@ -1467,17 +1468,22 @@ impl FakeTcp {
                 for r in replies {
                     let _ = self.send_raw(&encode(&r), pkt.src).await;
                 }
-                if let Some((peer, fin_pkt, fin_seq)) = pending_passive_fin {
+                if let Some((peer, fin_pkt, fin_seq, generation)) = pending_passive_fin {
                     // Retire the application route even if the final ACK never arrives.
-                    closed_peer = Some((peer, {
-                        let conns = self.conns.lock().await;
-                        conns.get(&peer).map(|c| c.generation).unwrap_or(0)
-                    }));
+                    closed_peer = Some((peer, generation));
+                    let same_generation = self
+                        .conns
+                        .lock()
+                        .await
+                        .get(&peer)
+                        .is_some_and(|conn| conn.generation == generation);
                     // A failed send leaves the original reservation available for retry.
-                    if self.send_raw(&encode(&fin_pkt), peer).await.is_ok() {
+                    if same_generation && self.send_raw(&encode(&fin_pkt), peer).await.is_ok() {
                         let mut conns = self.conns.lock().await;
                         if let Some(conn) = conns.get_mut(&peer) {
-                            if conn.pending_fin_seq == Some(fin_seq) {
+                            if conn.generation == generation
+                                && conn.pending_fin_seq == Some(fin_seq)
+                            {
                                 if conn.snd_nxt == fin_seq {
                                     conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
                                 }
@@ -3729,6 +3735,69 @@ mod tests {
         server.close_conn_if_generation(peer, gen1).await.unwrap();
         assert_eq!(server.conn_generation(peer).await, Some(gen2));
         assert!(server.conns.lock().await.contains_key(&peer));
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn client_close_events_do_not_accumulate_across_replacements() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let remote = server.local_addr();
+        let pump = pump_until_idle(server.clone()).await;
+        let client = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
+                .await
+                .unwrap(),
+        );
+        client.connect(remote).await.unwrap();
+        client.wait_established(remote).await.unwrap();
+        let drain = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        frame = client.recv_frame() => {
+                            if frame.is_err() {
+                                break;
+                            }
+                            let _ = client.take_closed_with_reason();
+                        }
+                        _ = client.wait_closed() => {
+                            let _ = client.take_closed_with_reason();
+                        }
+                    }
+                }
+            })
+        };
+        let peer = client.local_addr();
+        for seq in 1..8u32 {
+            let syn = TcpPacket {
+                src: remote,
+                dst: peer,
+                seq: 100 + seq,
+                ack: 0,
+                flags: TCP_SYN,
+                window: 64240,
+                ttl: 64,
+                df: true,
+                ip_id: seq as u16,
+                options: linux_syn_options(1460, 1, 7),
+                payload: Vec::new(),
+                ipv6: false,
+            };
+            server.send_raw(&encode(&syn), peer).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            client.take_closed_with_reason().is_empty(),
+            "client receive drain must keep close events from accumulating"
+        );
+        drain.abort();
         pump.abort();
     }
 }
