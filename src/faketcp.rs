@@ -374,6 +374,70 @@ pub fn encode(pkt: &TcpPacket) -> Vec<u8> {
     }
 }
 
+/// Linux IPv6 raw sockets deliver the TCP segment without the IPv6 header.
+/// Rebuild a header so `decode` can recover addresses and ports.
+pub fn rebuild_ipv6_datagram(
+    src: std::net::Ipv6Addr,
+    dst: std::net::Ipv6Addr,
+    hop_limit: u8,
+    segment: &[u8],
+) -> Vec<u8> {
+    let mut ip = Vec::with_capacity(40 + segment.len());
+    ip.extend_from_slice(&[0x60, 0, 0, 0]);
+    ip.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+    ip.push(6);
+    ip.push(hop_limit);
+    ip.extend_from_slice(&src.octets());
+    ip.extend_from_slice(&dst.octets());
+    ip.extend_from_slice(segment);
+    ip
+}
+
+#[cfg(target_os = "linux")]
+fn recv_linux_ipv6_tcp(fd: i32, buf: &mut [u8], local: SocketAddr) -> std::io::Result<Vec<u8>> {
+    let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr() as *mut _,
+        iov_len: buf.len(),
+    };
+    let mut control = [0u8; 256];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = &mut addr as *mut _ as *mut _;
+    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in6>() as _;
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr() as *mut _;
+    msg.msg_controllen = control.len() as _;
+    let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if n == 0 || buf.len() < 20 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "short ipv6 tcp segment",
+        ));
+    }
+    let src = std::net::Ipv6Addr::from(addr.sin6_addr.s6_addr);
+    let mut dst = match local.ip() {
+        std::net::IpAddr::V6(ip) => ip,
+        std::net::IpAddr::V4(_) => std::net::Ipv6Addr::UNSPECIFIED,
+    };
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            let hdr = &*cmsg;
+            if hdr.cmsg_level == libc::IPPROTO_IPV6 && hdr.cmsg_type == libc::IPV6_PKTINFO {
+                let info =
+                    std::ptr::read_unaligned(libc::CMSG_DATA(cmsg) as *const libc::in6_pktinfo);
+                dst = std::net::Ipv6Addr::from(info.ipi6_addr.s6_addr);
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Ok(rebuild_ipv6_datagram(src, dst, 64, &buf[..n as usize]))
+}
+
 pub fn decode(raw: &[u8]) -> Result<TcpPacket, &'static str> {
     if raw.is_empty() {
         return Err("empty");
@@ -611,6 +675,8 @@ struct RawIo {
     fd: i32,
     #[cfg(target_os = "linux")]
     ipv6: bool,
+    #[cfg(target_os = "linux")]
+    local: SocketAddr,
     #[cfg(windows)]
     handle: isize,
     #[cfg(windows)]
@@ -866,6 +932,12 @@ impl FakeTcp {
                 return Ok(());
             }
             let fin_seq = conn.pending_fin_seq.unwrap_or(conn.snd_nxt);
+            // Reserve the FIN sequence and leave Established before the send await
+            // so a concurrent send_frame cannot consume the same sequence number.
+            conn.pending_fin_seq = Some(fin_seq);
+            if conn.state == State::Established {
+                conn.enter_closing(State::FinWait1);
+            }
             let ip_id = conn.next_ip_id(false, self.stack);
             let window = conn.next_window(self.stack, 0);
             let src = conn.local;
@@ -889,14 +961,11 @@ impl FakeTcp {
             Ok(()) => {
                 let mut conns = self.conns.lock().await;
                 if let Some(conn) = conns.get_mut(&remote) {
-                    if conn.snd_nxt == fin_seq {
-                        conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
-                    }
-                    conn.pending_fin_seq = None;
-                    if conn.state == State::Established {
-                        conn.enter_closing(State::FinWait1);
-                    } else if conn.state != State::LastAck {
-                        conn.enter_closing(State::FinWait1);
+                    if conn.pending_fin_seq == Some(fin_seq) {
+                        if conn.snd_nxt == fin_seq {
+                            conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+                        }
+                        conn.pending_fin_seq = None;
                     }
                 }
                 Ok(())
@@ -905,6 +974,10 @@ impl FakeTcp {
                 let mut conns = self.conns.lock().await;
                 if let Some(conn) = conns.get_mut(&remote) {
                     conn.pending_fin_seq = Some(fin_seq);
+                    if conn.state == State::FinWait1 {
+                        conn.state = State::Established;
+                        conn.closing_since = None;
+                    }
                 }
                 Err(err)
             }
@@ -1394,9 +1467,26 @@ impl RawIo {
             if fd < 0 {
                 return Err("raw socket requires CAP_NET_RAW".into());
             }
+            if ipv6 {
+                let on: i32 = 1;
+                let rc = unsafe {
+                    libc::setsockopt(
+                        fd,
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_RECVPKTINFO,
+                        &on as *const _ as *const _,
+                        4,
+                    )
+                };
+                if rc < 0 {
+                    unsafe { libc::close(fd) };
+                    return Err("enable IPV6_RECVPKTINFO on raw socket".into());
+                }
+            }
             Ok(Self {
                 fd,
                 ipv6,
+                local,
                 shutdown: Arc::new(AtomicBool::new(false)),
                 worker: std::sync::Mutex::new(None),
             })
@@ -1426,6 +1516,8 @@ impl RawIo {
         #[cfg(target_os = "linux")]
         {
             let fd = self.fd;
+            let ipv6 = self.ipv6;
+            let local = self.local;
             let handle = std::thread::spawn(move || {
                 let mut buf = [0u8; 4096];
                 loop {
@@ -1451,22 +1543,34 @@ impl RawIo {
                     if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                         break;
                     }
-                    let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
-                    if n < 0 {
-                        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                        if err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK {
+                    let raw = if ipv6 {
+                        match recv_linux_ipv6_tcp(fd, &mut buf, local) {
+                            Ok(packet) => packet,
+                            Err(err)
+                                if err.kind() == std::io::ErrorKind::Interrupted
+                                    || err.kind() == std::io::ErrorKind::WouldBlock =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
+                        }
+                    } else {
+                        let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut _, buf.len(), 0) };
+                        if n < 0 {
+                            let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                            if err == libc::EINTR || err == libc::EAGAIN || err == libc::EWOULDBLOCK
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        if n == 0 {
                             continue;
                         }
-                        break;
-                    }
-                    if n == 0 {
-                        continue;
-                    }
-                    if let Ok(pkt) = decode(&buf[..n as usize]) {
-                        if tx
-                            .blocking_send((pkt.src, buf[..n as usize].to_vec()))
-                            .is_err()
-                        {
+                        buf[..n as usize].to_vec()
+                    };
+                    if let Ok(pkt) = decode(&raw) {
+                        if tx.blocking_send((pkt.src, raw)).is_err() {
                             break;
                         }
                     }
@@ -2042,6 +2146,24 @@ mod tests {
         let raw = encode(&v6);
         assert_eq!(raw[0] >> 4, 6);
         assert!(decode(&raw).unwrap().ipv6);
+        let segment = &raw[40..];
+        assert!(decode(segment).is_err());
+        let rebuilt = rebuild_ipv6_datagram(
+            match v6.src.ip() {
+                std::net::IpAddr::V6(ip) => ip,
+                std::net::IpAddr::V4(_) => panic!("expected ipv6"),
+            },
+            match v6.dst.ip() {
+                std::net::IpAddr::V6(ip) => ip,
+                std::net::IpAddr::V4(_) => panic!("expected ipv6"),
+            },
+            64,
+            segment,
+        );
+        let decoded = decode(&rebuilt).unwrap();
+        assert!(decoded.ipv6);
+        assert_eq!(decoded.src, v6.src);
+        assert_eq!(decoded.dst, v6.dst);
     }
 
     #[cfg(windows)]
@@ -2980,7 +3102,7 @@ mod tests {
         let stale = TcpPacket {
             src: a.local,
             dst: local_b,
-            seq: 1,
+            seq: rcv_nxt.wrapping_sub(1),
             ack: 0,
             flags: TCP_ACK,
             window: 64240,

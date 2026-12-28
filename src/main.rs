@@ -30,6 +30,8 @@ use kaze::wire::{cap, MsgType, SessionHeader};
 struct ShutdownWait {
     #[cfg(unix)]
     sigterm: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    sigint: tokio::signal::unix::Signal,
 }
 
 impl ShutdownWait {
@@ -38,6 +40,9 @@ impl ShutdownWait {
             #[cfg(unix)]
             sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
                 .map_err(|e| format!("register SIGTERM handler: {e}"))?,
+            #[cfg(unix)]
+            sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .map_err(|e| format!("register SIGINT handler: {e}"))?,
         })
     }
 
@@ -45,9 +50,7 @@ impl ShutdownWait {
         #[cfg(unix)]
         {
             tokio::select! {
-                result = tokio::signal::ctrl_c() => {
-                    let _ = result;
-                }
+                _ = self.sigint.recv() => {}
                 _ = self.sigterm.recv() => {}
             }
         }
@@ -55,6 +58,20 @@ impl ShutdownWait {
         {
             let _ = tokio::signal::ctrl_c().await;
         }
+    }
+}
+
+async fn observe_client_fake_mss(
+    session: &mut KazeSession,
+    fake_paths: &HashMap<String, Arc<kaze::faketcp::FakeTcp>>,
+    fake_remotes: &HashMap<String, SocketAddr>,
+    pid: &str,
+) {
+    let (Some(ft), Some(remote)) = (fake_paths.get(pid), fake_remotes.get(pid)) else {
+        return;
+    };
+    if let Some(mss) = session_mss_for_peer(ft.peer_mss(*remote).await) {
+        session.observe_peer_mss(mss);
     }
 }
 
@@ -1100,8 +1117,8 @@ async fn run_server(
                     }
                     if let Some(st)=sessions.get_mut(&sid){
                         if !st.session.carriers.contains_key(&fake_id){st.session.attach_carrier(fake_id.clone(),"faketcp".into());}
-                        st.path_addrs.insert(fake_id.clone(), (0, peer));
                         if st.session.on_packet(pkt,&fake_id,now){
+                            st.path_addrs.insert(fake_id.clone(), (0, peer));
                             if let Some(ft) = server_fakes.get(&fake_id) {
                                 if let Some(mss) = session_mss_for_peer(ft.peer_mss(peer).await) {
                                     st.session.observe_peer_mss(mss);
@@ -1632,17 +1649,17 @@ async fn run_client(
         let mut tls_out_tx: Option<mpsc::Sender<Vec<u8>>> = None;
         let (tls_in_tx, mut tls_in_rx) = mpsc::channel::<Vec<u8>>(512);
         if transport == "quic" {
-            tls_out_tx = Some(
-                quic::client_with_profile(
+            tls_out_tx = Some(tokio::select! {
+                _ = shutdown.recv() => return Ok(()),
+                result = quic::client_with_profile(
                     &server,
                     &server_name,
                     cfg.psk.clone(),
                     ca.clone(),
                     profile.clone(),
                     tls_in_tx.clone(),
-                )
-                .await?,
-            );
+                ) => result?,
+            });
             session.attach_carrier("tls".into(), "quic".into());
         } else if transport == "faketcp" {
             let stack = faketcp_stack.resolve_for_profile(profile.as_ref());
@@ -1683,8 +1700,14 @@ async fn run_client(
                 );
             }
             for (i, remote, ft) in bound_fakes {
-                ft.connect(remote).await?;
-                let _ = ft.wait_established(remote).await;
+                tokio::select! {
+                    _ = shutdown.recv() => return Ok(()),
+                    result = ft.connect(remote) => result?,
+                }
+                tokio::select! {
+                    _ = shutdown.recv() => return Ok(()),
+                    _ = ft.wait_established(remote) => {}
+                }
                 if let Some(mss) = session_mss_for_peer(ft.peer_mss(remote).await) {
                     session.observe_peer_mss(mss);
                 }
@@ -1824,10 +1847,14 @@ async fn run_client(
                 return Err("handshake timed out after 10s".into());
             }
             tokio::select! {
+                _ = shutdown.recv() => return Ok(()),
                 Some((pid, pkt)) = udp_in_rx.recv() => {
                     let now = mono_secs(origin);
                     let Some(pkt) = decode_client_path_packet(&pid, pkt, &mut sidecar_rx, client_text_obfs.as_ref()) else { continue; };
-                    if session.on_packet(&pkt,&pid,now) && !session.handshake_complete{init_pid=pid.clone();}
+                    if session.on_packet(&pkt,&pid,now) {
+                        observe_client_fake_mss(&mut session, &fake_paths, &fake_remotes, &pid).await;
+                        if !session.handshake_complete { init_pid = pid.clone(); }
+                    }
                     flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
                 }
                 Some(pkt) = tls_in_rx.recv() => {
@@ -2071,7 +2098,9 @@ async fn run_client(
                 Some((pid, pkt)) = udp_in_rx.recv() => {
                     let now = mono_secs(origin);
                     let Some(pkt) = decode_client_path_packet(&pid, pkt, &mut sidecar_rx, client_text_obfs.as_ref()) else { continue; };
-                    session.on_packet(&pkt,&pid,now);
+                    if session.on_packet(&pkt,&pid,now) {
+                        observe_client_fake_mss(&mut session, &fake_paths, &fake_remotes, &pid).await;
+                    }
                     drain_client_rx(&mut session, tun.as_deref(), &mut active_streams, bench, &mut bench_sent, &mut bench_rtts_ms, &mut bench_rx_bytes, now).await;
                     flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now).await;
                 }
@@ -2131,17 +2160,25 @@ async fn run_client(
                                     retry = retry.wrapping_add(1);
                                     let remote = remotes[retry % remotes.len()];
                                     if transport == "quic" {
-                                        if let Ok(tx) = quic::client_with_profile(
-                                            &remote.to_string(),
-                                            &server_name,
-                                            cfg.psk.clone(),
-                                            ca.clone(),
-                                            profile.clone(),
-                                            tls_in_tx.clone(),
-                                        )
-                                        .await
-                                        {
-                                            tls_out_tx = Some(tx);
+                                        let remote_text = remote.to_string();
+                                        tokio::select! {
+                                            _ = shutdown.recv() => {
+                                                session.save_path_memory(&server, &net_fp, wall_secs());
+                                                eprintln!("[kaze] client shutting down");
+                                                break;
+                                            }
+                                            result = quic::client_with_profile(
+                                                &remote_text,
+                                                &server_name,
+                                                cfg.psk.clone(),
+                                                ca.clone(),
+                                                profile.clone(),
+                                                tls_in_tx.clone(),
+                                            ) => {
+                                                if let Ok(tx) = result {
+                                                    tls_out_tx = Some(tx);
+                                                }
+                                            }
                                         }
                                     } else {
                                         tokio::select! {
@@ -2776,7 +2813,7 @@ mod cli_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn sigterm_runs_graceful_shutdown_and_firewall_cleanup() {
-        let mut shutdown = ShutdownWait::register().expect("register SIGTERM");
+        let mut shutdown = ShutdownWait::register().expect("register shutdown signals");
         let cleaned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cleaned_flag = cleaned.clone();
         let waiter = tokio::spawn(async move {
@@ -2796,6 +2833,23 @@ mod cli_tests {
             .expect("shutdown task panicked");
         assert!(cleaned.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!still_active);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sigint_is_registered_before_shutdown_is_polled() {
+        let mut shutdown = ShutdownWait::register().expect("register shutdown signals");
+        let waiter = tokio::spawn(async move {
+            shutdown.recv().await;
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+        tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("SIGINT shutdown timed out")
+            .expect("shutdown task panicked");
     }
 
     #[test]
