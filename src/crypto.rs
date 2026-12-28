@@ -164,7 +164,13 @@ impl SessionCipher {
     }
 }
 
-/// Sliding anti-replay / deduplication bitmap window (supports up to 4096 bits).
+/// Default session anti-replay window for AEAD packet numbers.
+///
+/// 8192 packets ≈ 1 KiB of bitset state per direction and covers high-BDP
+/// reordering without changing the wire format (receiver-side only).
+pub const SESSION_REPLAY_WINDOW: usize = 8192;
+
+/// Sliding anti-replay / deduplication bitmap window (supports up to 8192 bits).
 #[derive(Debug, Clone)]
 pub struct ReplayWindow {
     width: usize,
@@ -174,12 +180,21 @@ pub struct ReplayWindow {
 
 impl ReplayWindow {
     pub fn new(width: usize) -> Self {
+        let width = width.max(1);
         let n_words = (width + 63) / 64;
         Self {
             width,
             high: -1,
             words: vec![0u64; n_words],
         }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.words.len() * std::mem::size_of::<u64>()
     }
 
     pub fn high(&self) -> i64 {
@@ -243,5 +258,78 @@ impl ReplayWindow {
         }
         self.set_bit(offset);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_window_is_8192_and_about_1kib() {
+        let w = ReplayWindow::new(SESSION_REPLAY_WINDOW);
+        assert_eq!(w.width(), 8192);
+        assert_eq!(w.memory_bytes(), 1024);
+        let old = ReplayWindow::new(1024);
+        assert_eq!(old.memory_bytes(), 128);
+    }
+
+    #[test]
+    fn accepts_in_order_and_rejects_duplicates() {
+        let mut w = ReplayWindow::new(SESSION_REPLAY_WINDOW);
+        for n in 1..=64 {
+            assert!(w.accept(n), "seq {n}");
+        }
+        assert!(!w.accept(64));
+        assert!(!w.accept(1));
+        assert_eq!(w.high(), 64);
+    }
+
+    #[test]
+    fn accepts_reordering_up_to_window_and_drops_too_old() {
+        let mut w = ReplayWindow::new(SESSION_REPLAY_WINDOW);
+        assert!(w.accept(10_000));
+        // Burst of reordering that still sits inside the 8192-wide window.
+        for delta in 1..SESSION_REPLAY_WINDOW {
+            let seq = 10_000 - delta as u64;
+            assert!(w.accept(seq), "reorder seq {seq}");
+            assert!(!w.accept(seq), "duplicate {seq}");
+        }
+        // One past the window must drop.
+        assert!(!w.accept(10_000 - SESSION_REPLAY_WINDOW as u64));
+        // Far ahead slides the window; previously accepted low seq is now too old.
+        assert!(w.accept(10_000 + 1));
+        assert!(!w.accept(10_000 - SESSION_REPLAY_WINDOW as u64 + 1));
+    }
+
+    #[test]
+    fn wrap_around_boundary_near_i64_max_is_rejected() {
+        let mut w = ReplayWindow::new(SESSION_REPLAY_WINDOW);
+        assert!(w.accept(1));
+        assert!(!w.accept(u64::MAX));
+        assert!(!w.accept((i64::MAX as u64) + 1));
+    }
+
+    #[test]
+    fn large_forward_jump_clears_window() {
+        let mut w = ReplayWindow::new(SESSION_REPLAY_WINDOW);
+        assert!(w.accept(5));
+        assert!(w.accept(5 + SESSION_REPLAY_WINDOW as u64 + 10));
+        assert!(!w.accept(5));
+        assert!(w.accept(5 + SESSION_REPLAY_WINDOW as u64 + 9));
+    }
+
+    #[test]
+    fn widened_window_shift_check_stays_cheap() {
+        let mut w = ReplayWindow::new(SESSION_REPLAY_WINDOW);
+        for n in 1..=50_000u64 {
+            assert!(w.accept(n));
+            if n > 100 {
+                let late = n - 80;
+                let _ = w.accept(late);
+            }
+        }
+        assert_eq!(w.width(), SESSION_REPLAY_WINDOW);
+        assert_eq!(w.memory_bytes(), 1024);
     }
 }

@@ -497,17 +497,16 @@ pub async fn client_with_profile(
     let qspec = profile.quic_spec();
     let dcid_len = qspec.dcid_len.clamp(8, 20);
     let scid_len = qspec.scid_len.min(20);
-    let remotes = crate::ports::resolve(server).await?;
+    let remotes = crate::ports::resolve_client(server).await?;
     let mut last = "QUIC connect failed".to_string();
     let mut chosen = None;
     for remote in remotes {
-        let candidate = UdpSocket::bind(if remote.is_ipv4() {
-            "0.0.0.0:0"
+        let candidate = crate::iface::bind_udp_socket(if remote.is_ipv4() {
+            "0.0.0.0:0".parse().unwrap()
         } else {
-            "[::]:0"
+            "[::]:0".parse().unwrap()
         })
-        .await
-        .map_err(|e| e.to_string())?;
+        .await?;
         if candidate.connect(remote).await.is_err() {
             last = format!("QUIC connect {remote} failed");
             continue;

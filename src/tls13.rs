@@ -1,6 +1,6 @@
 //! Chrome-shaped TLS 1.3 with X25519MLKEM768 completed in one round trip.
 use crate::chrome::{self, ClientHello, HelloKeys, GROUP_X25519_MLKEM768};
-use crate::crypto::constant_time_eq;
+use crate::crypto::{constant_time_eq, ReplayWindow, SESSION_REPLAY_WINDOW};
 use crate::profile::{ChromeProfile, HandshakeProfile};
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_128_GCM};
 use hkdf::Hkdf;
@@ -184,7 +184,7 @@ async fn read_record_half(tcp: &mut tokio::net::tcp::OwnedReadHalf) -> io::Resul
     let mut hdr = [0u8; 5];
     tcp.read_exact(&mut hdr).await?;
     let n = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-    if n > 18432 {
+    if n > MAX_RECORD_BODY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "record too large",
@@ -270,11 +270,11 @@ fn open_record(
     Ok(plain.to_vec())
 }
 
-async fn read_record(tcp: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
+async fn read_record<S: AsyncReadExt + Unpin>(tcp: &mut S) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 5];
     tcp.read_exact(&mut hdr).await?;
     let n = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-    if n > 18432 {
+    if n > MAX_RECORD_BODY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "record too large",
@@ -283,6 +283,186 @@ async fn read_record(tcp: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
     let mut body = vec![0u8; n];
     tcp.read_exact(&mut body).await?;
     Ok((hdr[0], body))
+}
+
+/// Extra on-wire bytes for a camouflage datagram record versus a plain Kaze frame:
+/// TLS header (5) + explicit sequence (8) + AEAD tag (16) + inner type (1) +
+/// u16 length prefix (2) = 32, plus 5 B slack to match the previous 29 B reserve
+/// plus the new sequence field.
+pub const CAMOUFLAGE_TLS_RESERVE: usize = 37;
+const CAMOUFLAGE_SEQ_LEN: usize = 8;
+pub(crate) const MAX_RECORD_BODY: usize = 18_432;
+const MAX_DATAGRAM_PAYLOAD: usize = MAX_RECORD_BODY - CAMOUFLAGE_SEQ_LEN - 2 - 1 - 16;
+
+/// Post-handshake TLS 1.3 application-data codec used by fake-TCP camouflage.
+///
+/// Application records are datagram-safe: each Fake-TCP payload carries one
+/// complete `0x17 0x03 0x03` record whose body starts with an explicit sequence
+/// number. Loss or reordering therefore cannot desynchronize AEAD nonces.
+pub struct TlsAppSession {
+    read_key: LessSafeKey,
+    write_key: LessSafeKey,
+    read_iv: [u8; 12],
+    write_iv: [u8; 12],
+    read_seq: u64,
+    write_seq: u64,
+    replay: ReplayWindow,
+    buf: Vec<u8>,
+    pending: Vec<u8>,
+}
+
+impl TlsAppSession {
+    fn new(
+        read_key: LessSafeKey,
+        write_key: LessSafeKey,
+        read_iv: [u8; 12],
+        write_iv: [u8; 12],
+    ) -> Self {
+        Self {
+            read_key,
+            write_key,
+            read_iv,
+            write_iv,
+            read_seq: 0,
+            write_seq: 0,
+            replay: ReplayWindow::new(SESSION_REPLAY_WINDOW),
+            buf: Vec::new(),
+            pending: Vec::new(),
+        }
+    }
+
+    /// Seal one Kaze frame as a self-contained Fake-TCP datagram record.
+    pub fn seal_datagram(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
+        if payload.len() > MAX_DATAGRAM_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS datagram too large",
+            ));
+        }
+        let seq = self.write_seq;
+        self.write_seq = self.write_seq.saturating_add(1);
+        let mut plain = Vec::with_capacity(2 + payload.len() + 1);
+        plain.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        plain.extend_from_slice(payload);
+        plain.push(0x17);
+        let body_len = CAMOUFLAGE_SEQ_LEN + plain.len() + 16;
+        let mut header = vec![0x17, 0x03, 0x03];
+        header.extend_from_slice(&(body_len as u16).to_be_bytes());
+        self.write_key
+            .seal_in_place_append_tag(
+                nonce(&self.write_iv, seq),
+                Aad::from(header.clone()),
+                &mut plain,
+            )
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "tls seal"))?;
+        header.extend_from_slice(&seq.to_be_bytes());
+        header.extend_from_slice(&plain);
+        Ok(header)
+    }
+
+    /// Open one Fake-TCP datagram. Incomplete, duplicate, replayed, or
+    /// undecryptable records are ignored so later packets can still proceed.
+    pub fn open_datagram(&mut self, wire: &[u8]) -> io::Result<Option<Vec<u8>>> {
+        if wire.len() < 5 + CAMOUFLAGE_SEQ_LEN + 16 {
+            return Ok(None);
+        }
+        if wire[0] != 0x17 || wire[1] != 0x03 || wire[2] != 0x03 {
+            return Ok(None);
+        }
+        let n = u16::from_be_bytes([wire[3], wire[4]]) as usize;
+        if n > MAX_RECORD_BODY || wire.len() < 5 + n {
+            return Ok(None);
+        }
+        let body = &wire[5..5 + n];
+        if body.len() < CAMOUFLAGE_SEQ_LEN + 16 {
+            return Ok(None);
+        }
+        let seq = u64::from_be_bytes(body[..CAMOUFLAGE_SEQ_LEN].try_into().unwrap());
+        let mut buf = body[CAMOUFLAGE_SEQ_LEN..].to_vec();
+        let mut header = vec![0x17, 0x03, 0x03];
+        header.extend_from_slice(&(n as u16).to_be_bytes());
+        let plain = match self.read_key.open_in_place(
+            nonce(&self.read_iv, seq),
+            Aad::from(header),
+            &mut buf,
+        ) {
+            Ok(plain) => plain,
+            Err(_) => return Ok(None),
+        };
+        if plain.len() < 3 || plain.last() != Some(&0x17) {
+            return Ok(None);
+        }
+        let frame_len = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+        if plain.len() < 2 + frame_len + 1 {
+            return Ok(None);
+        }
+        if !self.replay.accept(seq) {
+            return Ok(None);
+        }
+        Ok(Some(plain[2..2 + frame_len].to_vec()))
+    }
+
+    pub fn seal_frame(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
+        let mut frame = Vec::with_capacity(2 + payload.len());
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        frame.extend_from_slice(payload);
+        let rec = seal_record(
+            &self.write_key,
+            &self.write_iv,
+            self.write_seq,
+            0x17,
+            &frame,
+        )?;
+        self.write_seq += 1;
+        Ok(rec)
+    }
+
+    pub fn push_wire(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+    }
+
+    pub fn pop_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+        loop {
+            if self.buf.len() >= 2 {
+                let n = u16::from_be_bytes([self.buf[0], self.buf[1]]) as usize;
+                if self.buf.len() >= 2 + n {
+                    let pkt = self.buf[2..2 + n].to_vec();
+                    self.buf.drain(..2 + n);
+                    return Ok(Some(pkt));
+                }
+            }
+            if self.pending.len() < 5 {
+                return Ok(None);
+            }
+            let n = u16::from_be_bytes([self.pending[3], self.pending[4]]) as usize;
+            if n > MAX_RECORD_BODY {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "record too large",
+                ));
+            }
+            if self.pending.len() < 5 + n {
+                return Ok(None);
+            }
+            let typ = self.pending[0];
+            let body = self.pending[5..5 + n].to_vec();
+            self.pending.drain(..5 + n);
+            if typ == 0x14 {
+                continue;
+            }
+            if typ != 0x17 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "expected app data",
+                ));
+            }
+            let plain = open_record(&self.read_key, &self.read_iv, self.read_seq, 0x17, &body)?;
+            self.read_seq += 1;
+            if plain.last() == Some(&0x17) {
+                self.buf.extend_from_slice(&plain[..plain.len() - 1]);
+            }
+        }
+    }
 }
 
 pub async fn read_client_hello(tcp: &mut TcpStream) -> io::Result<(Vec<u8>, ClientHello)> {
@@ -652,11 +832,30 @@ fn verify_certificate_verify(cert: &[u8], transcript: &[u8], msg: &[u8]) -> Resu
 }
 
 pub async fn server_handshake(
-    mut tcp: TcpStream,
-    _hello_record: &[u8],
+    tcp: TcpStream,
+    hello_record: &[u8],
     hello: &ClientHello,
     identity: &Identity,
 ) -> Result<TlsStream, String> {
+    let (tcp, app) = server_handshake_io(tcp, hello_record, hello, identity).await?;
+    Ok(TlsStream {
+        tcp,
+        read_key: app.read_key,
+        write_key: app.write_key,
+        read_iv: app.read_iv,
+        write_iv: app.write_iv,
+        read_seq: 0,
+        write_seq: 0,
+        buf: Vec::new(),
+    })
+}
+
+pub async fn server_handshake_io<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    mut tcp: S,
+    _hello_record: &[u8],
+    hello: &ClientHello,
+    identity: &Identity,
+) -> Result<(S, TlsAppSession), String> {
     let client_share = hello
         .key_shares
         .iter()
@@ -728,16 +927,10 @@ pub async fn server_handshake(
     let s_ap = derive_secret(&master, "s ap traffic", &transcript);
     let (write_key, write_iv) = traffic_keys(&s_ap);
     let (read_key, read_iv) = traffic_keys(&c_ap);
-    Ok(TlsStream {
+    Ok((
         tcp,
-        read_key,
-        write_key,
-        read_iv,
-        write_iv,
-        read_seq: 0,
-        write_seq: 0,
-        buf: Vec::new(),
-    })
+        TlsAppSession::new(read_key, write_key, read_iv, write_iv),
+    ))
 }
 
 pub async fn client_handshake(
@@ -750,12 +943,32 @@ pub async fn client_handshake(
 }
 
 pub async fn client_handshake_with_profile(
-    mut tcp: TcpStream,
+    tcp: TcpStream,
     psk: &[u8],
     server_name: &str,
     ca: Option<&std::path::Path>,
     profile: &dyn HandshakeProfile,
 ) -> Result<TlsStream, String> {
+    let (tcp, app) = client_handshake_with_profile_io(tcp, psk, server_name, ca, profile).await?;
+    Ok(TlsStream {
+        tcp,
+        read_key: app.read_key,
+        write_key: app.write_key,
+        read_iv: app.read_iv,
+        write_iv: app.write_iv,
+        read_seq: 0,
+        write_seq: 0,
+        buf: Vec::new(),
+    })
+}
+
+pub async fn client_handshake_with_profile_io<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    mut tcp: S,
+    psk: &[u8],
+    server_name: &str,
+    ca: Option<&std::path::Path>,
+    profile: &dyn HandshakeProfile,
+) -> Result<(S, TlsAppSession), String> {
     let keys = HelloKeys::generate()?;
     let hello = profile.build_tcp_hello(psk, server_name, &keys);
     let mut rec = vec![0x16, 0x03, 0x01];
@@ -849,16 +1062,10 @@ pub async fn client_handshake_with_profile(
         "[kaze] TLS group X25519MLKEM768 1-RTT profile={}",
         profile.name()
     );
-    Ok(TlsStream {
+    Ok((
         tcp,
-        read_key,
-        write_key,
-        read_iv,
-        write_iv,
-        read_seq: 0,
-        write_seq: 0,
-        buf: Vec::new(),
-    })
+        TlsAppSession::new(read_key, write_key, read_iv, write_iv),
+    ))
 }
 
 pub fn peek_is_kaze(psk: &[u8], hello: &ClientHello) -> bool {

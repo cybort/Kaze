@@ -209,10 +209,50 @@ impl KazeSession {
         is_client: bool,
         cfg: KazeConfig,
         session_id: Option<u64>,
-        mut local_caps: u32,
+        local_caps: u32,
         has_raw_privilege: bool,
         memory_store: Option<PathMemoryStore>,
     ) -> Self {
+        Self::try_new(
+            is_client,
+            cfg,
+            session_id,
+            local_caps,
+            has_raw_privilege,
+            memory_store,
+        )
+        .expect("invalid session MTU budget")
+    }
+
+    fn carrier_budget(cfg: &KazeConfig, kind: &str) -> Result<MtuBudget, String> {
+        let budget = MtuBudget::compute_with_obfs(
+            kind,
+            cfg.mtu.outer_pmtu,
+            cfg.mtu.ip_header_bytes,
+            cfg.mtu.pad_reserve_bytes,
+            cfg.mtu.obfs_reserve_bytes,
+        )?;
+        if kind == "faketcp" && cfg.mtu.faketcp_tls_camouflage {
+            return budget
+                .with_tls_reserve(crate::tls13::CAMOUFLAGE_TLS_RESERVE)
+                .map_err(|e| format!("fake-TCP TLS reserve: {e}"));
+        }
+        Ok(budget)
+    }
+
+    /// Validate configured budgets before registering or activating any path.
+    pub fn try_new(
+        is_client: bool,
+        cfg: KazeConfig,
+        session_id: Option<u64>,
+        mut local_caps: u32,
+        has_raw_privilege: bool,
+        memory_store: Option<PathMemoryStore>,
+    ) -> Result<Self, String> {
+        let mtu_budget = Self::carrier_budget(&cfg, "udp")?;
+        if cfg.mtu.faketcp_tls_camouflage {
+            Self::carrier_budget(&cfg, "faketcp")?;
+        }
         if !cfg.path.enabled {
             local_caps &= !cap::MULTIPATH;
         }
@@ -243,14 +283,6 @@ impl KazeSession {
             cfg.rate.burst_bytes,
             cfg.rate.min_wire_bw_bps,
         );
-        let mtu_budget = MtuBudget::compute_with_obfs(
-            "udp",
-            cfg.mtu.outer_pmtu,
-            cfg.mtu.ip_header_bytes,
-            cfg.mtu.pad_reserve_bytes,
-            cfg.mtu.obfs_reserve_bytes,
-        )
-        .expect("default MTU budget");
         let prober = SizeBlackholeProber::new(
             cfg.mtu.size_probe_enabled,
             cfg.mtu.size_probe_max_per_min,
@@ -267,7 +299,7 @@ impl KazeSession {
         let resume_ctrl = CarefulResumeController::new(cfg.resume.clone());
         let datagram_bearer = DatagramBearer::new(cfg.reorder.clone());
 
-        Self {
+        Ok(Self {
             stripes: Default::default(),
             is_client,
             cfg,
@@ -280,7 +312,7 @@ impl KazeSession {
             priv_key,
             local_pub,
             cipher: None,
-            window: ReplayWindow::new(1024),
+            window: ReplayWindow::new(crate::crypto::SESSION_REPLAY_WINDOW),
             tx_pkt_num: 1,
             hello: None,
             response: None,
@@ -333,7 +365,7 @@ impl KazeSession {
             delivered_datagrams: VecDeque::new(),
             delivered_stream_data: BTreeMap::new(),
             outbox: VecDeque::new(),
-        }
+        })
     }
 
     pub fn attach_carrier(&mut self, path_id: String, carrier_type: String) {
@@ -405,6 +437,16 @@ impl KazeSession {
         let Some(kind) = self.carriers.get(pid).map(|c| c.carrier_type.clone()) else {
             return;
         };
+        let Ok(mut budget) = Self::carrier_budget(&self.cfg, &kind) else {
+            self.metrics.record_loop_trigger("path", "invalid_mtu");
+            return;
+        };
+        if let Some(mss) = self.peer_mss {
+            budget.apply_peer_mss(mss);
+        }
+        if self.consecutive_blackholes >= 3 {
+            budget.clamp_for_blackhole(self.peer_mss);
+        }
         self.carrier_mgr.confirm_switch(&kind);
         let mp = (self.negotiated_caps & cap::MULTIPATH) != 0;
         for path in self.path_mgr.paths.values_mut() {
@@ -413,21 +455,16 @@ impl KazeSession {
                 path.trial.stale = path.path_id != pid;
             }
         }
-        if let Ok(mut b) = MtuBudget::compute_with_obfs(
-            &kind,
-            self.cfg.mtu.outer_pmtu,
-            self.cfg.mtu.ip_header_bytes,
-            self.cfg.mtu.pad_reserve_bytes,
-            self.cfg.mtu.obfs_reserve_bytes,
-        ) {
-            if let Some(mss) = self.peer_mss {
-                b.apply_peer_mss(mss);
-            }
-            if self.consecutive_blackholes >= 3 {
-                b.clamp_for_blackhole(self.peer_mss);
-            }
-            self.mtu_budget = b;
+        self.mtu_budget = budget;
+    }
+
+    fn stream_chunk_budget(&self) -> Option<usize> {
+        let mut budget = self.mtu_budget.max_inner_payload_bytes().max(1);
+        if self.cfg.mtu.faketcp_tls_camouflage {
+            let tls = Self::carrier_budget(&self.cfg, "faketcp").ok()?;
+            budget = budget.min(tls.max_inner_payload_bytes());
         }
+        Some(budget)
     }
 
     /// Apply a passively learned peer TCP MSS to this session's MTU budget.
@@ -536,6 +573,30 @@ impl KazeSession {
     // ------------------------------------------------------------------
     // 4-Way Authenticated Handshake (Kaze v2)
     // ------------------------------------------------------------------
+    /// Cached client hello, including after the handshake has completed.
+    pub fn cached_handshake_init(&self) -> Option<Vec<u8>> {
+        self.hello.clone()
+    }
+
+    pub fn cached_handshake_response(&self) -> Option<&[u8]> {
+        self.response.as_deref()
+    }
+
+    /// Reply directly to a candidate without treating the captured init as
+    /// proof of address ownership. Only a fresh encrypted packet can move it.
+    pub fn path_refresh_response(&mut self, init: &[u8], now: f64) -> Option<&[u8]> {
+        if self.is_client
+            || !self.handshake_complete
+            || self.timed_out
+            || self.hello.as_deref() != Some(init)
+            || now - self.last_response < 0.1
+        {
+            return None;
+        }
+        self.last_response = now;
+        self.cached_handshake_response()
+    }
+
     pub fn build_handshake_init(&mut self) -> Result<Vec<u8>, &'static str> {
         if !self.is_client || self.handshake_complete {
             return Err("invalid state for handshake init");
@@ -659,6 +720,15 @@ impl KazeSession {
             self.send_encrypted(MsgType::Finish, &resp[76..108], pid, now, "payload", false);
         } else if let Ok(init) = self.build_handshake_init() {
             self.send_plain(init, pid, now);
+        }
+    }
+
+    /// Send the authenticated init before attaching an additional plain fake-TCP path.
+    pub fn send_path_init(&mut self, pid: &str, now: f64) {
+        if self.is_client && self.handshake_complete && !self.timed_out {
+            if let Some(init) = self.cached_handshake_init() {
+                self.send_plain(init, pid, now);
+            }
         }
     }
 
@@ -808,7 +878,10 @@ impl KazeSession {
         if let Some(old_cipher) = self.cipher.take() {
             self.draining = Some(DrainingState {
                 cipher: old_cipher,
-                window: std::mem::replace(&mut self.window, ReplayWindow::new(1024)),
+                window: std::mem::replace(
+                    &mut self.window,
+                    ReplayWindow::new(crate::crypto::SESSION_REPLAY_WINDOW),
+                ),
                 expires_at: now + self.cfg.carrier.drain_ms / 1000.0,
                 paths: old_paths,
             });
@@ -1039,16 +1112,18 @@ impl KazeSession {
                 .select_pinned_path(current_pin.as_deref(), &mut self.metrics)
         };
         let Some(pid) = chosen else { return false };
+        let Some(chunk_sz) = self.stream_chunk_budget() else {
+            return false;
+        };
+        let writable = self.carriers.get(&pid).map(|c| c.writable).unwrap_or(false);
+        if !writable {
+            return false;
+        }
         let st = self.streams.get_mut(&stream_id).unwrap();
         st.pinned_path_id = Some(pid.clone());
         if st.failed {
             return false;
         }
-        let writable = self.carriers.get(&pid).map(|c| c.writable).unwrap_or(false);
-        if !writable {
-            return false;
-        }
-        let chunk_sz = self.mtu_budget.max_inner_payload_bytes();
         let count = if data.is_empty() {
             1
         } else {
@@ -1662,7 +1737,9 @@ impl KazeSession {
             return Err("invalid stream bearer header");
         }
         let payload = &pt[BEARER_HEADER_SIZE..];
-        self.get_or_create_stream(bh.channel_id)?;
+        if self.get_or_create_stream(bh.channel_id)?.failed {
+            return Err("stream already failed");
+        }
         let cur_buf_len = self
             .delivered_stream_data
             .get(&bh.channel_id)
@@ -2032,10 +2109,15 @@ impl KazeSession {
                     frag_total: 1,
                     pad_len: 0,
                 };
-                let payload = &self.streams[&sid].in_flight[&seq].payload;
+                let payload = self.streams[&sid].in_flight[&seq].payload.clone();
+                // A stream sequence acknowledges a whole chunk. After an MTU
+                // reduction, size new chunks to fit but retry admitted ones intact.
+                // Transient clamps can recover. A persistent limit exhausts the
+                // usual backoff and retry budget and fails only this stream.
+                let oversized = payload.len() > self.mtu_budget.max_inner_payload_bytes();
                 let mut body = Vec::with_capacity(BEARER_HEADER_SIZE + payload.len());
                 body.extend_from_slice(&bh.pack());
-                body.extend_from_slice(payload);
+                body.extend_from_slice(&payload);
                 if self
                     .send_encrypted(MsgType::DataStream, &body, &alt, now, "payload", false)
                     .is_none()
@@ -2057,6 +2139,10 @@ impl KazeSession {
                     item.last_tx_at = now;
                     item.retries += 1;
                     item.path_id = alt;
+                }
+                if oversized {
+                    self.metrics
+                        .record_loop_trigger("stream", "mtu_shrink_retry");
                 }
                 self.metrics.stream_retransmits += 1;
             }
@@ -2131,12 +2217,17 @@ impl KazeSession {
         let Some(size) = self.prober.next_probe_size(&self.mtu_budget, now) else {
             return;
         };
-        let overhead = self.mtu_budget.ip_header + self.mtu_budget.carrier_header + 40;
-        if size <= overhead || 128 <= overhead {
+        let overhead = self.mtu_budget.ip_header
+            + self.mtu_budget.carrier_header
+            + self.mtu_budget.tls_reserve
+            + 40;
+        // IPv6 with fake-TCP TLS can exceed the usual 128-byte control size.
+        let control_size = 128.max(overhead + 1);
+        if size <= control_size {
             return;
         }
         let mut t_buf = vec![0u8; size - overhead];
-        let mut c_buf = vec![0u8; 128 - overhead];
+        let mut c_buf = vec![0u8; control_size - overhead];
         rand::rngs::OsRng.fill_bytes(&mut t_buf);
         rand::rngs::OsRng.fill_bytes(&mut c_buf);
 

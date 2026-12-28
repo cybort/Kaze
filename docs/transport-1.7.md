@@ -10,9 +10,9 @@
 | [1.5.0](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.0) | RS 数据组扩大至 40，最高 95% 冗余，逐会话协商，按探测阶段分析丢包，多管并行 | 保留流与数据报分离。新增的修复能力按会话协商。直接提升冗余上限可能挤占有效载荷，先按缺口补发 |
 | [1.5.1](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.1) 至 [1.5.3](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.3) | 带宽硬上限、解码缓存、高 RTT 稳定性、脚本版号、自动协商加密套件 | 保留线速令牌桶，限制增量修复缓存，增加 version --short。未改认证与密码套件 |
 | [1.5.4](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.4) 至 [1.5.6](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.6) | 高 BDP 最多八管、扩缩容滞回、短突发平滑、增量 RS-HARQ、低流量优先单管 | Kaze 的数据报已有 HARQ。本次将增量修复扩展到有序流，仍以原有 SACK 重传兜底。沿用已建立的路径，避免为短请求额外建连 |
-| [1.6.0](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.6.0) 至 [1.6.3](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.6.3) | 端口复用、域名热切换、多端口、昼夜带宽先验、浏览器外形更新 | 地址解析增加离散端口与区间混用。保留显式端口和系统解析器。未增加定时 DNS 切换、昼夜学习、内核分流或指纹功能 |
+| [1.6.0](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.6.0) 至 [1.6.3](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.6.3) | 端口复用、域名热切换、多端口、昼夜带宽先验、浏览器外形更新 | 地址解析增加离散端口与区间混用。保留显式端口和系统解析器。客户端主机名远端可省略端口（默认 443，含 QUIC），并按 `--dns-refresh-secs` 周期重解析；仅 UDP 与 fake-TCP 路径在当前 IP 退出结果集时自动切换，QUIC 与 TLS 连接保持原对端。未增加昼夜学习或内核分流 |
 | [1.7.0](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.7.0) | 滑窗 StreamFEC、滚动 XOR 和 Cauchy SIMD、乱序容忍、单向时延反馈、动态批量发送 | 先解决临时乱序导致的误报，维持 28 字节反馈与原条带。滑窗会改变修复包的覆盖范围，需要单独协商和评测。没有新增单向时钟估算 |
-| [1.7.1](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.7.1) | 后台扩管、按双向负载为交互流选路、按会话调度、多网卡绑定与部署脚本 | 双端轮转发送，首包优先选择负载较低的可用路径。为服务端目标 TCP 连接增加源 IP 绑定 |
+| [1.7.1](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.7.1) | 后台扩管、按双向负载为交互流选路、按会话调度、多网卡绑定与部署脚本 | 双端轮转发送，首包优先选择负载较低的可用路径。为服务端目标 TCP 连接增加源 IP 绑定，并可用 `--outbound-interface` 把出站套接字绑到指定网卡 |
 
 ## 为什么优先处理排队
 

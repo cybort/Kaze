@@ -29,6 +29,8 @@ pub struct MtuBudget {
     pub fec_header: usize,
     pub bearer_header: usize,
     pub obfs_reserve: usize,
+    /// TLS 1.3 record + length-prefix overhead inside a fake-TCP payload.
+    pub tls_reserve: usize,
 }
 
 impl MtuBudget {
@@ -51,6 +53,7 @@ impl MtuBudget {
             fec_header: FEC_HEADER_SIZE + 6,
             bearer_header: BEARER_HEADER_SIZE,
             obfs_reserve: 0,
+            tls_reserve: 0,
         };
         budget.finish(outer_pmtu)
     }
@@ -74,8 +77,15 @@ impl MtuBudget {
             fec_header: FEC_HEADER_SIZE + 6,
             bearer_header: BEARER_HEADER_SIZE,
             obfs_reserve,
+            tls_reserve: 0,
         };
         budget.finish(outer_pmtu)
+    }
+
+    pub fn with_tls_reserve(mut self, tls_reserve: usize) -> Result<Self, String> {
+        self.tls_reserve = tls_reserve;
+        let outer = self.outer_pmtu;
+        self.finish(outer)
     }
 
     fn finish(self, outer_pmtu: usize) -> Result<Self, String> {
@@ -93,6 +103,7 @@ impl MtuBudget {
         self.outer_pmtu
             .saturating_sub(self.ip_header + self.carrier_header)
             .saturating_sub(self.obfs_reserve)
+            .saturating_sub(self.tls_reserve)
     }
 
     pub fn max_fec_symbol_bytes(&self) -> usize {
@@ -115,6 +126,7 @@ impl MtuBudget {
             + self.bearer_header
             + inner_len
             + pad_len
+            + self.tls_reserve
     }
 
     fn min_inner_payload_bytes(&self) -> usize {
@@ -384,6 +396,25 @@ mod tests {
         assert_eq!(b.outer_pmtu, 1340);
         assert!(!b.apply_peer_mss(1400));
         assert_eq!(b.outer_pmtu, 1340);
+    }
+
+    #[test]
+    fn faketcp_tls_camouflage_reserves_record_overhead() {
+        let plain = MtuBudget::compute("faketcp", 1450, 20, 16).unwrap();
+        let reserve = crate::tls13::CAMOUFLAGE_TLS_RESERVE;
+        let tls = plain.clone().with_tls_reserve(reserve).unwrap();
+        assert_eq!(plain.carrier_header, 20);
+        assert_eq!(tls.tls_reserve, reserve);
+        assert_eq!(
+            plain.max_inner_payload_bytes() - tls.max_inner_payload_bytes(),
+            reserve
+        );
+        assert_eq!(
+            tls.wire_size_for_inner(100, 0) - plain.wire_size_for_inner(100, 0),
+            reserve
+        );
+        // Peer MSS still maps through the TCP header, not the inner TLS reserve.
+        assert_eq!(tls.pmtu_for_peer_mss(1300), 1340);
     }
 
     #[test]

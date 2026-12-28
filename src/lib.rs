@@ -1,6 +1,7 @@
 //! Kaze v2 — Rust weak-network tunnel library.
 
 pub mod bearers;
+pub mod camouflage;
 pub mod chrome;
 pub mod config;
 pub mod control;
@@ -9,6 +10,7 @@ pub mod faketcp;
 pub mod fallback;
 pub mod fec;
 pub mod firewall;
+pub mod iface;
 pub mod metrics;
 pub mod mtu;
 pub mod obfs;

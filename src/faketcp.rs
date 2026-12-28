@@ -192,6 +192,7 @@ pub fn allocate_ephemeral_port(local: SocketAddr) -> Result<(SocketAddr, socket2
     };
     let guard = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
         .map_err(|e| format!("allocate ephemeral fake-tcp TCP socket on {local}: {e}"))?;
+    crate::iface::bind_socket(&guard, local.is_ipv6())?;
     guard
         .bind(&local.into())
         .map_err(|e| format!("allocate ephemeral fake-tcp port on {local}: {e}"))?;
@@ -206,28 +207,24 @@ pub fn allocate_ephemeral_port(local: SocketAddr) -> Result<(SocketAddr, socket2
     Ok((SocketAddr::new(local.ip(), bound.port()), guard))
 }
 
-fn resolve_local_source(local: SocketAddr, remote: SocketAddr) -> SocketAddr {
+fn resolve_local_source(local: SocketAddr, remote: SocketAddr) -> Result<SocketAddr, String> {
     if !local.ip().is_unspecified() {
-        return local;
+        return Ok(local);
     }
     let probe_bind = if remote.is_ipv6() {
         "[::]:0"
     } else {
         "0.0.0.0:0"
     };
-    if let Ok(sock) = std::net::UdpSocket::bind(probe_bind) {
-        if sock.connect(remote).is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                return SocketAddr::new(addr.ip(), local.port());
-            }
-        }
-    }
-    let fallback_ip = if remote.is_ipv6() {
-        IpAddr::V6(Ipv6Addr::LOCALHOST)
-    } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
-    };
-    SocketAddr::new(fallback_ip, local.port())
+    let sock =
+        std::net::UdpSocket::bind(probe_bind).map_err(|e| format!("source probe bind: {e}"))?;
+    crate::iface::bind_std_udp(&sock)?;
+    sock.connect(remote)
+        .map_err(|e| format!("source probe connect {remote}: {e}"))?;
+    let addr = sock
+        .local_addr()
+        .map_err(|e| format!("source probe local addr: {e}"))?;
+    Ok(SocketAddr::new(addr.ip(), local.port()))
 }
 
 /// Build a narrow WinDivert filter expression scoped to this fake-TCP instance.
@@ -663,6 +660,9 @@ pub struct FakeTcp {
     min_peer_mss: AtomicU16,
     wire: Wire,
     inbox: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
+    closed: std::sync::Mutex<Vec<SocketAddr>>,
+    deferred_close: std::sync::Mutex<Vec<SocketAddr>>,
+    close_notify: tokio::sync::Notify,
     #[cfg(test)]
     fail_sends: AtomicBool,
 }
@@ -746,16 +746,20 @@ impl FakeTcp {
             (Wire::Raw(raw), effective_local, true)
         } else {
             let sock = Arc::new(
-                UdpSocket::bind(local)
+                crate::iface::bind_udp_socket(local)
                     .await
                     .map_err(|e| format!("faketcp bind {local}: {e}"))?,
             );
             let bound = sock.local_addr().unwrap_or(local);
             let sock2 = sock.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 65535];
                 loop {
-                    match sock2.recv_from(&mut buf).await {
+                    let received = tokio::select! {
+                        _ = tx.closed() => break,
+                        result = sock2.recv_from(&mut buf) => result,
+                    };
+                    match received {
                         Ok((n, peer)) => {
                             if tx.send((peer, buf[..n].to_vec())).await.is_err() {
                                 break;
@@ -780,6 +784,9 @@ impl FakeTcp {
             min_peer_mss: AtomicU16::new(0),
             wire,
             inbox: Mutex::new(rx),
+            closed: std::sync::Mutex::new(Vec::new()),
+            deferred_close: std::sync::Mutex::new(Vec::new()),
+            close_notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             fail_sends: AtomicBool::new(false),
         })
@@ -837,7 +844,7 @@ impl FakeTcp {
         } else {
             DEFAULT_MSS_V4
         };
-        let src = resolve_local_source(self.local, remote);
+        let src = resolve_local_source(self.local, remote)?;
         let mut conn = Conn::new(State::SynSent, seq.wrapping_add(1), 0, 0, self.stack, src);
         let ip_id = conn.next_ip_id(false, self.stack);
         let window = conn.current_window;
@@ -996,7 +1003,47 @@ impl FakeTcp {
         }
     }
 
+    fn note_closed(&self, peer: SocketAddr) {
+        if let Ok(mut closed) = self.closed.lock() {
+            if !closed.contains(&peer) {
+                closed.push(peer);
+            }
+        }
+        self.close_notify.notify_one();
+    }
+
+    pub fn take_closed(&self) -> Vec<SocketAddr> {
+        self.closed
+            .lock()
+            .map(|mut closed| closed.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub async fn wait_closed(&self) {
+        self.close_notify.notified().await;
+    }
+
+    fn defer_close(&self, peer: SocketAddr) {
+        if let Ok(mut deferred) = self.deferred_close.lock() {
+            if !deferred.contains(&peer) {
+                deferred.push(peer);
+            }
+        }
+    }
+
+    fn flush_deferred_closes(&self) {
+        let pending = self
+            .deferred_close
+            .lock()
+            .map(|mut deferred| deferred.drain(..).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for peer in pending {
+            self.note_closed(peer);
+        }
+    }
+
     pub async fn recv_frame(&self) -> Result<(SocketAddr, Vec<u8>), String> {
+        self.flush_deferred_closes();
         loop {
             let (peer, raw) = self
                 .inbox
@@ -1017,6 +1064,7 @@ impl FakeTcp {
             // RFC 5961 §3.2 strict RST validation
             if pkt.flags & TCP_RST != 0 {
                 let mut challenge_pkt = None;
+                let mut rst_closed = false;
                 {
                     let mut conns = self.conns.lock().await;
                     if let Some(conn) = conns.get_mut(&pkt.src) {
@@ -1024,6 +1072,8 @@ impl FakeTcp {
                             let accept_rst = pkt.flags & TCP_ACK != 0 && pkt.ack == conn.snd_nxt;
                             if accept_rst {
                                 conns.remove(&pkt.src);
+                                drop(conns);
+                                self.note_closed(pkt.src);
                             }
                             continue;
                         }
@@ -1031,6 +1081,7 @@ impl FakeTcp {
                         match validate_rst_rfc5961(pkt.seq, conn.rcv_nxt, wnd) {
                             RstAction::Accept => {
                                 conns.remove(&pkt.src);
+                                rst_closed = true;
                             }
                             RstAction::ChallengeAck => {
                                 if conn.allow_challenge_ack() {
@@ -1059,6 +1110,9 @@ impl FakeTcp {
                             RstAction::Drop => {}
                         }
                     }
+                }
+                if rst_closed {
+                    self.note_closed(pkt.src);
                 }
                 if let Some(ack) = challenge_pkt {
                     let _ = self.send_raw(&encode(&ack), pkt.src).await;
@@ -1095,7 +1149,10 @@ impl FakeTcp {
                     conn.peer_mss = learned_mss;
                     let ip_id = conn.next_ip_id(true, self.stack);
                     let window = conn.current_window;
-                    conns.insert(pkt.src, conn);
+                    if conns.insert(pkt.src, conn).is_some() {
+                        // A new SYN can replace a peer before its final ACK arrives.
+                        self.note_closed(pkt.src);
+                    }
                     TcpPacket {
                         src: reply_src,
                         dst: pkt.src,
@@ -1164,6 +1221,7 @@ impl FakeTcp {
                 let mut replies: Vec<TcpPacket> = Vec::new();
                 let mut delivered: Option<(SocketAddr, Vec<u8>)> = None;
                 let mut pending_passive_fin: Option<(SocketAddr, TcpPacket, u32)> = None;
+                let mut closed_peer = None;
                 {
                     let mut conns = self.conns.lock().await;
                     if let Some(conn) = conns.get_mut(&pkt.src) {
@@ -1260,6 +1318,7 @@ impl FakeTcp {
                                     State::FinWait1 | State::LastAck | State::SynSent => {
                                         conn.pending_fin_seq = None;
                                         conns.remove(&pkt.src);
+                                        closed_peer = Some(pkt.src);
                                     }
                                 }
                             }
@@ -1270,6 +1329,8 @@ impl FakeTcp {
                     let _ = self.send_raw(&encode(&r), pkt.src).await;
                 }
                 if let Some((peer, fin_pkt, fin_seq)) = pending_passive_fin {
+                    // Retire the application route even if the final ACK never arrives.
+                    closed_peer = Some(peer);
                     // A failed send leaves the original reservation available for retry.
                     if self.send_raw(&encode(&fin_pkt), peer).await.is_ok() {
                         let mut conns = self.conns.lock().await;
@@ -1284,7 +1345,14 @@ impl FakeTcp {
                     }
                 }
                 if let Some(item) = delivered {
+                    // Deliver the FIN payload before retiring the application route.
+                    if let Some(peer) = closed_peer {
+                        self.defer_close(peer);
+                    }
                     return Ok(item);
+                }
+                if let Some(peer) = closed_peer {
+                    self.note_closed(peer);
                 }
                 continue;
             }
@@ -1294,6 +1362,8 @@ impl FakeTcp {
                 if let Some(conn) = conns.get_mut(&pkt.src) {
                     if conn.state == State::LastAck && pkt.ack == conn.snd_nxt {
                         conns.remove(&pkt.src);
+                        drop(conns);
+                        self.note_closed(pkt.src);
                         continue;
                     }
                     if conn.state == State::SynRecv {
@@ -1480,6 +1550,10 @@ impl RawIo {
                     return Err("enable IPV6_RECVPKTINFO on raw socket".into());
                 }
             }
+            if let Err(e) = crate::iface::bind_raw_fd(fd, ipv6) {
+                unsafe { libc::close(fd) };
+                return Err(e);
+            }
             Ok(Self {
                 fd,
                 ipv6,
@@ -1516,7 +1590,7 @@ impl RawIo {
             let ipv6 = self.ipv6;
             let local = self.local;
             let handle = std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 65535];
                 loop {
                     if shutdown.load(Ordering::SeqCst) {
                         break;
@@ -1586,7 +1660,7 @@ impl RawIo {
             let remotes = self.remotes.clone();
             let is_server = self.is_server;
             let join = std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 65535];
                 loop {
                     if shutdown.load(Ordering::SeqCst) {
                         break;
@@ -1648,6 +1722,10 @@ impl RawIo {
                         4,
                     );
                 }
+                if let Err(e) = crate::iface::bind_raw_fd(send_fd, true) {
+                    unsafe { libc::close(send_fd) };
+                    return Err(e);
+                }
                 let IpAddr::V6(ip) = remote.ip() else {
                     unsafe { libc::close(send_fd) };
                     return Err("expected ipv6".into());
@@ -1692,6 +1770,10 @@ impl RawIo {
                         &hdrincl as *const _ as *const _,
                         4,
                     );
+                }
+                if let Err(e) = crate::iface::bind_raw_fd(send_fd, false) {
+                    unsafe { libc::close(send_fd) };
+                    return Err(e);
                 }
                 let addr = libc::sockaddr_in {
                     sin_family: libc::AF_INET as _,
@@ -1892,6 +1974,27 @@ pub async fn bind_range(bind: &str, remotes: Vec<SocketAddr>) -> Result<Vec<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_silent_userspace_path_releases_socket() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let path = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let Wire::Udp(socket) = &path.wire else {
+            panic!("expected userspace path")
+        };
+        let socket = Arc::downgrade(socket);
+        tokio::task::yield_now().await;
+        drop(path);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while socket.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle receive task retained its socket");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
