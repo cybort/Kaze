@@ -121,6 +121,8 @@ struct BindingState {
     last_sent: f64,
 }
 
+const FAILOVER_PROBE: &[u8] = b"failover";
+
 fn counts_as_user_activity(msg_type: MsgType, category: &str) -> bool {
     if matches!(category, "keepalive" | "probe") {
         return false;
@@ -749,19 +751,41 @@ impl KazeSession {
     pub fn send_path_init(&mut self, pid: &str, now: f64) {
         if self.is_client && self.handshake_complete && !self.timed_out {
             if let Some(init) = self.cached_handshake_init() {
-                self.send_plain(init, pid, now);
+                self.send_plain_ex(init, pid, now, false);
             }
         }
     }
 
+    fn path_encap_overhead(&self, pid: &str) -> usize {
+        let Some(carrier) = self.carriers.get(pid) else {
+            return 0;
+        };
+        match carrier.carrier_type.as_str() {
+            "faketcp" => {
+                self.mtu_budget.ip_header
+                    + self.mtu_budget.carrier_header
+                    + self.mtu_budget.tls_reserve
+            }
+            "udp" => self.mtu_budget.ip_header + self.mtu_budget.carrier_header,
+            _ => self.mtu_budget.tls_reserve,
+        }
+    }
+
     fn send_plain(&mut self, data: Vec<u8>, pid: &str, now: f64) {
-        if self.wire_budget.try_consume(data.len(), now) {
+        self.send_plain_ex(data, pid, now, true);
+    }
+
+    fn send_plain_ex(&mut self, data: Vec<u8>, pid: &str, now: f64, user: bool) {
+        let billed = data.len() + self.path_encap_overhead(pid);
+        if self.wire_budget.try_consume(billed, now) {
             let n = data.len();
             self.outbox.push_back((pid.to_string(), data));
-            self.metrics.wire_bytes_sent += n as u64;
+            self.metrics.wire_bytes_sent += billed as u64;
             self.path_mgr.record_send(pid, n, &mut self.metrics);
             self.last_tx = now;
-            self.last_user_tx = now;
+            if user {
+                self.last_user_tx = now;
+            }
         }
     }
 
@@ -801,7 +825,8 @@ impl KazeSession {
         let Some(cinfo) = self.carriers.get(path_id) else {
             return None;
         };
-        if !prepaid && (!cinfo.writable || !self.reserve(plaintext.len() + 40, now)) {
+        let overhead = self.path_encap_overhead(path_id);
+        if !prepaid && (!cinfo.writable || !self.reserve(plaintext.len() + 40 + overhead, now)) {
             return None;
         }
         let epoch = self.epoch;
@@ -817,7 +842,7 @@ impl KazeSession {
         self.outbox.push_back((path_id.to_string(), wire_pkt));
         self.path_mgr
             .record_send(path_id, wire_len, &mut self.metrics);
-        self.metrics.wire_bytes_sent += wire_len as u64;
+        self.metrics.wire_bytes_sent += (wire_len + overhead) as u64;
         self.last_tx = now;
         if counts_as_user_activity(msg_type, category) {
             self.last_user_tx = now;
@@ -937,6 +962,25 @@ impl KazeSession {
     // Bearer 1: Datagram Send (No ARQ, RS-FEC + HARQ + MTU Pad/Split)
     // ------------------------------------------------------------------
     pub fn send_datagram(&mut self, payload: &[u8], now: f64, path_id: Option<&str>) -> bool {
+        self.send_datagram_category(payload, now, path_id, "payload")
+    }
+
+    pub fn send_background_datagram(
+        &mut self,
+        payload: &[u8],
+        now: f64,
+        path_id: Option<&str>,
+    ) -> bool {
+        self.send_datagram_category(payload, now, path_id, "probe")
+    }
+
+    fn send_datagram_category(
+        &mut self,
+        payload: &[u8],
+        now: f64,
+        path_id: Option<&str>,
+        category: &str,
+    ) -> bool {
         if !self.handshake_complete
             || self.timed_out
             || (self.negotiated_caps & cap::DATAGRAM) == 0
@@ -976,7 +1020,8 @@ impl KazeSession {
         if chunks.len() > 255 {
             return false;
         }
-        let reserve_bytes = payload.len() + chunks.len() * (70 + pad_len);
+        let reserve_bytes =
+            payload.len() + chunks.len() * (70 + pad_len + self.path_encap_overhead(&pid));
         if !self.reserve(reserve_bytes, now) {
             return false;
         }
@@ -1030,7 +1075,7 @@ impl KazeSession {
             body.extend_from_slice(&fh.pack());
             body.extend_from_slice(&framed);
 
-            self.send_encrypted(MsgType::DataDatagram, &body, &pid, now, "payload", true);
+            self.send_encrypted(MsgType::DataDatagram, &body, &pid, now, category, true);
             *self.tx_payload.entry(pid.clone()).or_insert(0) += chunk.len() as u64;
             *self.tx_wire.entry(pid.clone()).or_insert(0) += (40 + body.len()) as u64;
 
@@ -1163,7 +1208,10 @@ impl KazeSession {
         if st.next_tx_seq + (count as u32) > st.send_base + st.window {
             return false;
         }
-        if !self.reserve(data.len() + 52 * count, now) {
+        if !self.reserve(
+            data.len() + 52 * count + count * self.path_encap_overhead(&pid),
+            now,
+        ) {
             return false;
         }
 
@@ -1342,9 +1390,7 @@ impl KazeSession {
             return Err("data before handshake complete");
         }
         self.last_rx = now;
-        if counts_as_user_activity(h.msg_type, "") {
-            self.last_user_rx = now;
-        }
+        let mut user_rx = counts_as_user_activity(h.msg_type, "");
         if h.epoch == self.epoch {
             self.binding = None;
         }
@@ -1381,6 +1427,14 @@ impl KazeSession {
                             now,
                             h.msg_type == MsgType::HarqRepair,
                         )?;
+                        if h.msg_type == MsgType::DataDatagram
+                            && self
+                                .delivered_datagrams
+                                .back()
+                                .is_some_and(|payload| payload.as_slice() == FAILOVER_PROBE)
+                        {
+                            user_rx = false;
+                        }
                         if seq_n != 0 {
                             self.observe_path_seq(pid, seq_n, now);
                         }
@@ -1439,6 +1493,9 @@ impl KazeSession {
                 }
             }
             _ => {}
+        }
+        if user_rx {
+            self.last_user_rx = now;
         }
         Ok(())
     }

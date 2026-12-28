@@ -212,7 +212,7 @@ let profile = registry.resolve("my-browser")?;
 
 未启用 TUN 的 Rust 服务端回显已认证数据报。sent 仅含成功提交的包，backpressure 为本地拒发次数，received 和 loss_pct 以等待期结束时的回显为准。goodput_mbps 是回显载荷除以发送时长，amplification 仅含 Kaze 层开销。延迟是收到回显的样本往返时间。使用 --metrics 127.0.0.1:9100 和 --score 10 开启 HTTP 与周期 JSON。/healthz 表示进程可响应，服务端 /metrics 当前仅显示一次采样中的一个会话。
 
-可用 --tier 0..4 调整初始 RS 冗余，--max-mbps 默认 200，--memory 指定客户端路径记忆文件。`--max-up-mbps` / `KAZE_MAX_UP_MBPS` 限制客户端到服务端的本地 TX，`--max-down-mbps` / `KAZE_MAX_DOWN_MBPS` 限制服务端到客户端的本地 TX。二者都是每会话线速上限（含 FEC 与封装开销），不是服务端全部会话合计。有效本地 TX 优先级为：本端方向 CLI 旗标 > 对应环境变量 > `--max-mbps` > 默认 200。客户端配置 download 上限或服务端配置 upload 上限时只警告，因为本地 pacing 不能限制对端 TX。控制参数见 [config.rs](src/config.rs)。实现未经独立安全审计，避免将未经认证的本地接口暴露到公网。
+可用 --tier 0..4 调整初始 RS 冗余，--max-mbps 默认 200，--memory 指定客户端路径记忆文件。`--max-up-mbps` / `KAZE_MAX_UP_MBPS` 限制客户端到服务端的本地 TX，`--max-down-mbps` / `KAZE_MAX_DOWN_MBPS` 限制服务端到客户端的本地 TX。二者都是每会话线速上限（含 FEC、TLS camouflage 记录头，以及 fake-TCP/IP 传输头），不是服务端全部会话合计。有效本地 TX 优先级为：本端方向 CLI 旗标 > 对应环境变量 > `--max-mbps` > 默认 200。客户端配置 download 上限或服务端配置 upload 上限时只警告，因为本地 pacing 不能限制对端 TX。控制参数见 [config.rs](src/config.rs)。实现未经独立安全审计，避免将未经认证的本地接口暴露到公网。
 
 客户端 fake-TCP 可用 `--idle-rotate-secs` / `KAZE_IDLE_ROTATE_SECS` 在握手完成后、会话空闲达到该秒数时更换临时源端口。默认 0 关闭；非 0 值必须 ≥ 30。该选项只作用于客户端 fake-TCP，UDP/QUIC/TLS 会忽略并记录一次说明。轮换与 DNS 热切换互斥；校验失败时保留旧路径并指数退避。
 

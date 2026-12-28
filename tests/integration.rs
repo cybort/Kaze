@@ -1446,3 +1446,104 @@ fn directional_rate_cap_clamps_wire_budget_tokens() {
     assert!(budget.try_consume(1000, 1.0));
     assert!(budget.try_consume(1000, 2.0));
 }
+
+fn make_faketcp_tls_pair(max_bps: u64) -> (KazeSession, KazeSession) {
+    let mut cfg = KazeConfig::new(test_psk()).unwrap();
+    cfg.mtu.faketcp_tls_camouflage = true;
+    cfg.rate.max_wire_bw_bps = max_bps;
+    cfg.rate.target_bw_bps = max_bps;
+    cfg.rate.min_wire_bw_bps = max_bps.min(1_000_000);
+    let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+    let mut server = KazeSession::new(false, cfg, Some(client.session_id), cap::ALL, true, None);
+    client.attach_carrier("fake-0".into(), "faketcp".into());
+    server.attach_carrier("fake-0".into(), "faketcp".into());
+    client.send_hello("fake-0", 10.0);
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.01);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.02);
+    }
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.03);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.04);
+    }
+    assert!(client.handshake_complete);
+    assert!(server.handshake_complete);
+    (client, server)
+}
+
+#[test]
+fn small_packet_faketcp_tls_wire_rate_stays_within_cap() {
+    let cap_bps = 1_000_000u64;
+    let (mut client, _) = make_faketcp_tls_pair(cap_bps);
+    let overhead = client.mtu_budget.ip_header
+        + client.mtu_budget.carrier_header
+        + client.mtu_budget.tls_reserve;
+    assert!(overhead >= 20 + 20 + 37);
+
+    let mut now = 11.0;
+    while client.send_datagram(&[0x5a; 64], now, None) {
+        client.outbox.clear();
+        now += 0.0001;
+    }
+    client.outbox.clear();
+
+    now = 12.0;
+    while client.send_datagram(&[0x5a; 64], now, None) {
+        client.outbox.clear();
+    }
+    let start = now;
+    let end = start + 2.0;
+    let mut outer_bytes = 0usize;
+    while now < end {
+        if client.send_datagram(&[0x5a; 64], now, None) {
+            for (_, pkt) in client.outbox.drain(..) {
+                outer_bytes += pkt.len() + overhead;
+            }
+        }
+        now += 0.001;
+    }
+    let elapsed = end - start;
+    let wire_bps = (outer_bytes as f64) * 8.0 / elapsed;
+    assert!(
+        wire_bps <= cap_bps as f64 * 1.02,
+        "small-packet fake-TCP+TLS wire rate {wire_bps:.0} bps exceeded cap {cap_bps}"
+    );
+}
+
+#[test]
+fn automatic_failover_datagrams_do_not_advance_user_activity() {
+    let (mut client, mut server) = make_pair();
+    let user_tx = client.last_user_tx;
+    let user_rx = server.last_user_rx;
+    assert!(client.send_background_datagram(b"failover", 12.0, None));
+    assert_eq!(client.last_user_tx, user_tx);
+    for (pid, pkt) in client.outbox.drain(..) {
+        assert!(server.on_packet(&pkt, &pid, 12.01));
+    }
+    assert_eq!(server.last_user_rx, user_rx);
+    assert_eq!(
+        server.delivered_datagrams.back().map(Vec::as_slice),
+        Some(&b"failover"[..])
+    );
+
+    assert!(client.send_datagram(b"app-payload", 13.0, None));
+    assert!(client.last_user_tx >= 13.0);
+    for (pid, pkt) in client.outbox.drain(..) {
+        assert!(server.on_packet(&pkt, &pid, 13.01));
+    }
+    assert!(server.last_user_rx >= 13.01);
+}
+
+#[test]
+fn path_init_does_not_advance_user_activity() {
+    let (mut client, _) = make_pair();
+    client.attach_carrier("fake-1".into(), "faketcp".into());
+    let user_tx = client.last_user_tx;
+    client.send_path_init("fake-1", 15.0);
+    assert!(!client.outbox.is_empty());
+    assert_eq!(client.last_user_tx, user_tx);
+}

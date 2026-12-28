@@ -61,7 +61,7 @@ pub fn spawn_faketcp(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(_permit) = slots().try_acquire_owned() else {
-            let _ = ft.close_conn(peer).await;
+            let _ = ft.close_conn_if_generation(peer, generation).await;
             return;
         };
         let _ = splice_faketcp(ft, peer, generation, first, dest, inbound).await;
@@ -110,7 +110,7 @@ pub async fn splice_faketcp(
         fin_clock,
     )
     .await;
-    let _ = ft.close_conn(peer).await;
+    let _ = ft.close_conn_if_generation(peer, generation).await;
     result
 }
 

@@ -30,7 +30,7 @@
 
 ## Phase 3 工程取舍
 
-方向带宽上限 `--max-up-mbps` / `--max-down-mbps`（`KAZE_MAX_UP_MBPS` / `KAZE_MAX_DOWN_MBPS`）按客户端视角解释：`up` 限制客户端发往服务端的本地 TX，`down` 限制服务端发往客户端的本地 TX。上限是每会话线速（含 FEC 与封装开销），不是服务端全部会话的合计。有效本地 TX 的优先级为：本端方向 CLI 旗标 > 对应环境变量 > `--max-mbps` > 默认 200。本端若配置了对向旗标，只记录一次警告，因为本地 pacing 只能限制本地 TX。
+方向带宽上限 `--max-up-mbps` / `--max-down-mbps`（`KAZE_MAX_UP_MBPS` / `KAZE_MAX_DOWN_MBPS`）按客户端视角解释：`up` 限制客户端发往服务端的本地 TX，`down` 限制服务端发往客户端的本地 TX。上限是每会话线速（含 FEC、TLS camouflage 记录头，以及 fake-TCP/IP 传输头），不是服务端全部会话的合计。空闲轮换只统计业务收发，自动 failover 探测和路径准入重试不刷新业务时钟；某一备用路径处于 `pending_plain` 时只跳过该路径。有效本地 TX 的优先级为：本端方向 CLI 旗标 > 对应环境变量 > `--max-mbps` > 默认 200。本端若配置了对向旗标，只记录一次警告，因为本地 pacing 只能限制本地 TX。
 
 客户端 fake-TCP 可用 `--idle-rotate-secs` / `KAZE_IDLE_ROTATE_SECS` 在会话空闲后更换临时源端口。默认 0 关闭；非 0 且小于 30 会在启动时报错。UDP、QUIC、TLS 会忽略该选项，避免 UDP 耗尽服务端 16 路径表。轮换与 `--dns-refresh-secs` 路径替换互斥，失败时保留旧路径并按 `2 * idle_rotate_secs` 起指数退避，上限 1800 秒。
 

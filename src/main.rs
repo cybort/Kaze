@@ -959,39 +959,39 @@ fn cleanup_fin_drains(fin_drains: &mut HashMap<(SocketAddr, u64), tokio::task::A
     fin_drains.retain(|_, handle| !handle.is_finished());
 }
 
-fn abort_fin_drains_for_peer(
+fn abort_fin_drain(
     fin_drains: &mut HashMap<(SocketAddr, u64), tokio::task::AbortHandle>,
     peer: SocketAddr,
+    generation: u64,
 ) {
-    let keys: Vec<_> = fin_drains
-        .keys()
-        .copied()
-        .filter(|(addr, _)| *addr == peer)
-        .collect();
-    for key in keys {
-        if let Some(handle) = fin_drains.remove(&key) {
-            handle.abort();
-        }
+    if let Some(handle) = fin_drains.remove(&(peer, generation)) {
+        handle.abort();
     }
 }
 
 fn retire_closed_routes(
     routes: &mut HashMap<SocketAddr, PeerRoute>,
     fin_drains: &mut HashMap<(SocketAddr, u64), tokio::task::AbortHandle>,
-    closed: Vec<(SocketAddr, kaze::faketcp::CloseReason)>,
+    closed: Vec<kaze::faketcp::CloseEvent>,
 ) -> Vec<SocketAddr> {
     cleanup_fin_drains(fin_drains);
     let mut peers = Vec::with_capacity(closed.len());
-    for (peer, reason) in closed {
-        if let Some(route) = routes.remove(&peer) {
-            if let Some(entry) = route.retire(reason) {
-                fin_drains.insert((peer, entry.0), entry.1);
+    for event in closed {
+        let peer = event.peer;
+        let stale_route = routes
+            .get(&peer)
+            .is_some_and(|route| route.generation != 0 && route.generation != event.generation);
+        if !stale_route {
+            if let Some(route) = routes.remove(&peer) {
+                if let Some(entry) = route.retire(event.reason) {
+                    fin_drains.insert((peer, entry.0), entry.1);
+                }
             }
+            peers.push(peer);
         }
-        if reason != kaze::faketcp::CloseReason::Fin {
-            abort_fin_drains_for_peer(fin_drains, peer);
+        if event.reason != kaze::faketcp::CloseReason::Fin {
+            abort_fin_drain(fin_drains, peer, event.generation);
         }
-        peers.push(peer);
     }
     peers
 }
@@ -1039,8 +1039,12 @@ async fn demux_server_faketcp(
                     if !routes.get(&peer).is_some_and(|route| route.worker.id() == worker) {
                         continue;
                     }
-                    if routes.remove(&peer).is_some_and(|route| route.drain_on_close) {
-                        let _ = ft.close_conn(peer).await;
+                    if let Some(route) = routes.remove(&peer) {
+                        if route.drain_on_close {
+                            let _ = ft
+                                .close_conn_if_generation(peer, route.generation)
+                                .await;
+                        }
                     }
                     kaze_peers.remove(&peer);
                     hello_bufs.remove(&peer);
@@ -1371,6 +1375,13 @@ fn resolve_optional_mbps(
     }
 }
 
+fn opposite_direction_configured(cli: Option<f64>, env_key: &str) -> bool {
+    cli.is_some()
+        || std::env::var(env_key)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+}
+
 fn resolve_local_tx_mbps(
     is_client: bool,
     max_mbps: f64,
@@ -1378,17 +1389,17 @@ fn resolve_local_tx_mbps(
     max_down_mbps: Option<f64>,
 ) -> Result<f64, String> {
     validate_mbps(max_mbps, "--max-mbps")?;
-    let up = resolve_optional_mbps(max_up_mbps, "--max-up-mbps", "KAZE_MAX_UP_MBPS")?;
-    let down = resolve_optional_mbps(max_down_mbps, "--max-down-mbps", "KAZE_MAX_DOWN_MBPS")?;
     if is_client {
-        if down.is_some() {
+        let up = resolve_optional_mbps(max_up_mbps, "--max-up-mbps", "KAZE_MAX_UP_MBPS")?;
+        if opposite_direction_configured(max_down_mbps, "KAZE_MAX_DOWN_MBPS") {
             eprintln!(
                 "[kaze] --max-down-mbps / KAZE_MAX_DOWN_MBPS paces server TX only; configure the download cap on the server"
             );
         }
         Ok(up.unwrap_or(max_mbps))
     } else {
-        if up.is_some() {
+        let down = resolve_optional_mbps(max_down_mbps, "--max-down-mbps", "KAZE_MAX_DOWN_MBPS")?;
+        if opposite_direction_configured(max_up_mbps, "KAZE_MAX_UP_MBPS") {
             eprintln!(
                 "[kaze] --max-up-mbps / KAZE_MAX_UP_MBPS paces client TX only; configure the upload cap on the client"
             );
@@ -1432,6 +1443,23 @@ fn idle_rotate_path_due(
         return false;
     }
     true
+}
+
+fn idle_rotate_commit_allowed(
+    now: f64,
+    started_user_rx: f64,
+    started_user_tx: f64,
+    last_user_rx: f64,
+    last_user_tx: f64,
+    idle_rotate_secs: u64,
+) -> bool {
+    last_user_rx <= started_user_rx
+        && last_user_tx <= started_user_tx
+        && now - last_user_rx.max(last_user_tx) >= idle_rotate_secs as f64
+}
+
+fn idle_path_pending_plain(pending_plain: &std::collections::VecDeque<String>, pid: &str) -> bool {
+    pending_plain.iter().any(|id| id == pid)
 }
 
 fn idle_rotate_backoff_secs(idle_rotate_secs: u64, failures: u32) -> u64 {
@@ -3096,6 +3124,7 @@ async fn run_client(
         let (idle_tx, mut idle_rx) = mpsc::channel::<DnsFakeMsg>(16);
         let mut idle_backoff: HashMap<String, (f64, u32)> = HashMap::new();
         let mut idle_last_rotated: HashMap<String, f64> = HashMap::new();
+        let mut idle_rotate_started: Option<(String, f64, f64)> = None;
 
         loop {
             if bench {
@@ -3262,7 +3291,7 @@ async fn run_client(
                         } else if !candidates.is_empty() {
                             retry = retry.wrapping_add(1);
                             let next = candidates[retry % candidates.len()].clone();
-                            session.send_datagram(b"failover", now, Some(&next));
+                            session.send_background_datagram(b"failover", now, Some(&next));
                             session.metrics.record_loop_trigger("path", "port_failover");
                         }
                     }
@@ -3317,37 +3346,58 @@ async fn run_client(
                     match msg {
                         DnsFakeMsg::Ready(ready) => {
                             let pid = ready.pid.clone();
-                            apply_fake_path_ready(
-                                ready,
-                                &mut session,
-                                &mut fake_rx,
-                                &mut fake_paths,
-                                &mut client_guards,
-                                &mut fake_remotes,
-                                &mut pending_plain,
-                                &mut fake_camo,
-                                &udp_in_tx,
-                            )
-                            .await;
-                            idle_backoff.remove(&pid);
                             let now = mono_secs(origin);
-                            idle_last_rotated.insert(pid.clone(), now);
-                            session.send_encrypted(
-                                MsgType::Keepalive,
-                                &[],
-                                &pid,
-                                now,
-                                "keepalive",
-                                false,
+                            let still_idle = idle_rotate_started.as_ref().is_some_and(
+                                |(started_pid, started_rx, started_tx)| {
+                                    started_pid == &pid
+                                        && idle_rotate_commit_allowed(
+                                            now,
+                                            *started_rx,
+                                            *started_tx,
+                                            session.last_user_rx,
+                                            session.last_user_tx,
+                                            idle_rotate_secs,
+                                        )
+                                },
                             );
-                            flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now, &fake_camo).await;
+                            if !still_idle {
+                                let _ = ready.ft.close_conn(ready.next).await;
+                                drop(ready);
+                            } else {
+                                apply_fake_path_ready(
+                                    ready,
+                                    &mut session,
+                                    &mut fake_rx,
+                                    &mut fake_paths,
+                                    &mut client_guards,
+                                    &mut fake_remotes,
+                                    &mut pending_plain,
+                                    &mut fake_camo,
+                                    &udp_in_tx,
+                                )
+                                .await;
+                                idle_backoff.remove(&pid);
+                                idle_last_rotated.insert(pid.clone(), now);
+                                session.send_encrypted(
+                                    MsgType::Keepalive,
+                                    &[],
+                                    &pid,
+                                    now,
+                                    "keepalive",
+                                    false,
+                                );
+                                flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now, &fake_camo).await;
+                            }
+                            idle_rotate_started = None;
                         }
                         DnsFakeMsg::Done { switched, .. } => {
                             if let Some(worker) = idle_worker.take() { let _ = worker.await; }
+                            idle_rotate_started = None;
                             let _ = switched;
                         }
                         DnsFakeMsg::IdleFailed { pid } => {
                             if let Some(worker) = idle_worker.take() { let _ = worker.await; }
+                            idle_rotate_started = None;
                             let now = mono_secs(origin);
                             let failures = idle_backoff.get(&pid).map(|(_, n)| *n).unwrap_or(0);
                             let wait = idle_rotate_backoff_secs(idle_rotate_secs, failures);
@@ -3357,9 +3407,12 @@ async fn run_client(
                 }
                 _ = idle_tick.tick(), if idle_enabled && idle_worker.is_none() && dns_worker.is_none() => {
                     let now = mono_secs(origin);
-                    if session.handshake_complete && pending_plain.is_empty() {
+                    if session.handshake_complete {
                         let candidate = fake_remotes.iter().find_map(|(pid, remote)| {
                             if !pid.starts_with("fake-") {
+                                return None;
+                            }
+                            if idle_path_pending_plain(&pending_plain, pid) {
                                 return None;
                             }
                             if !idle_rotate_path_due(
@@ -3383,6 +3436,11 @@ async fn run_client(
                             let profile = profile.clone();
                             let stack = faketcp_stack.resolve_for_profile(profile.as_ref());
                             let idle_tx = idle_tx.clone();
+                            idle_rotate_started = Some((
+                                pid.clone(),
+                                session.last_user_rx,
+                                session.last_user_tx,
+                            ));
                             idle_worker = Some(tokio::spawn(async move {
                                 let (ft, guard) = match bind_client_fake(
                                     remote,
@@ -4554,6 +4612,87 @@ mod cli_tests {
         std::env::set_var("KAZE_MAX_DOWN_MBPS", "inf");
         assert!(resolve_local_tx_mbps(false, 200.0, None, None).is_err());
         std::env::remove_var("KAZE_MAX_DOWN_MBPS");
+    }
+
+    #[test]
+    fn opposite_direction_invalid_bandwidth_does_not_abort_startup() {
+        std::env::set_var("KAZE_MAX_DOWN_MBPS", "invalid");
+        assert_eq!(
+            resolve_local_tx_mbps(true, 200.0, Some(12.0), None).unwrap(),
+            12.0
+        );
+        std::env::remove_var("KAZE_MAX_DOWN_MBPS");
+
+        std::env::set_var("KAZE_MAX_UP_MBPS", "invalid");
+        assert_eq!(
+            resolve_local_tx_mbps(false, 200.0, None, Some(9.0)).unwrap(),
+            9.0
+        );
+        std::env::remove_var("KAZE_MAX_UP_MBPS");
+    }
+
+    #[test]
+    fn idle_rotation_commit_requires_continued_idleness() {
+        assert!(idle_rotate_commit_allowed(40.0, 10.0, 10.0, 10.0, 10.0, 30));
+        assert!(!idle_rotate_commit_allowed(
+            40.0, 10.0, 10.0, 35.0, 10.0, 30
+        ));
+        assert!(!idle_rotate_commit_allowed(
+            40.0, 10.0, 10.0, 10.0, 35.0, 30
+        ));
+        assert!(!idle_rotate_commit_allowed(
+            25.0, 10.0, 10.0, 10.0, 10.0, 30
+        ));
+    }
+
+    #[test]
+    fn pending_plain_blocks_only_the_unadmitted_path() {
+        let pending = std::collections::VecDeque::from(["fake-1".to_string()]);
+        assert!(!idle_path_pending_plain(&pending, "fake-0"));
+        assert!(idle_path_pending_plain(&pending, "fake-1"));
+    }
+
+    #[tokio::test]
+    async fn hard_close_aborts_only_matching_fin_drain_generation() {
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let drain_a = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let abort_a = drain_a.abort_handle();
+        let worker_b = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        let (tx, _rx) = mpsc::channel(1);
+        let mut routes = HashMap::new();
+        routes.insert(
+            peer,
+            PeerRoute {
+                drain_on_close: true,
+                tx,
+                worker: worker_b,
+                generation: 2,
+                fin_clock: None,
+            },
+        );
+        let mut fin_drains = HashMap::new();
+        fin_drains.insert((peer, 1), abort_a.clone());
+        let closed = retire_closed_routes(
+            &mut routes,
+            &mut fin_drains,
+            vec![kaze::faketcp::CloseEvent {
+                peer,
+                generation: 2,
+                reason: kaze::faketcp::CloseReason::Rst,
+            }],
+        );
+        assert_eq!(closed, vec![peer]);
+        assert!(routes.is_empty());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !abort_a.is_finished(),
+            "generation A FIN drain must survive generation B RST"
+        );
+        drain_a.abort();
     }
 
     #[test]
