@@ -1494,6 +1494,30 @@ fn idle_ready_drain_decision(
     }
 }
 
+fn take_idle_ready_batch(
+    udp_in_rx: &mut mpsc::Receiver<(String, Vec<u8>)>,
+    tls_in_rx: &mut mpsc::Receiver<Vec<u8>>,
+    batch: usize,
+) -> (Vec<(String, Vec<u8>)>, Vec<Vec<u8>>, usize) {
+    let mut udp = Vec::new();
+    let mut tls = Vec::new();
+    let mut drained = 0usize;
+    while drained < batch {
+        if let Ok(item) = udp_in_rx.try_recv() {
+            drained += 1;
+            udp.push(item);
+            continue;
+        }
+        if let Ok(pkt) = tls_in_rx.try_recv() {
+            drained += 1;
+            tls.push(pkt);
+            continue;
+        }
+        break;
+    }
+    (udp, tls, drained)
+}
+
 fn resolve_idle_rotate_secs(cli: Option<u64>, env_val: Option<&str>) -> Result<u64, String> {
     let value = if let Some(v) = cli {
         v
@@ -3241,33 +3265,21 @@ async fn run_client(
             if let Some(ready) = pending_idle_ready.take() {
                 let pid = ready.pid.clone();
                 let now = mono_secs(origin);
-                let mut drained = 0usize;
-                while drained < IDLE_READY_DRAIN_BATCH {
-                    if let Ok((in_pid, in_pkt)) = udp_in_rx.try_recv() {
-                        drained += 1;
-                        let Some(in_pkt) = decode_client_path_packet(
-                            &in_pid,
-                            in_pkt,
-                            &mut sidecar_rx,
-                            client_text_obfs.as_ref(),
-                        ) else {
-                            continue;
-                        };
-                        if pending_plain.contains(&in_pid) {
-                            if admit_plain_fake_path(&mut session, &in_pid, &in_pkt, now) {
-                                pending_plain.retain(|id| id != &in_pid);
-                                note_fake_path_destination(&mut session, &fake_remotes, &in_pid);
-                                observe_client_fake_mss(
-                                    &mut session,
-                                    &fake_paths,
-                                    &fake_remotes,
-                                    &in_pid,
-                                )
-                                .await;
-                            }
-                            continue;
-                        }
-                        if session.on_packet(&in_pkt, &in_pid, now) {
+                let (udp_batch, tls_batch, drained) =
+                    take_idle_ready_batch(&mut udp_in_rx, &mut tls_in_rx, IDLE_READY_DRAIN_BATCH);
+                for (in_pid, in_pkt) in udp_batch {
+                    let Some(in_pkt) = decode_client_path_packet(
+                        &in_pid,
+                        in_pkt,
+                        &mut sidecar_rx,
+                        client_text_obfs.as_ref(),
+                    ) else {
+                        continue;
+                    };
+                    if pending_plain.contains(&in_pid) {
+                        if admit_plain_fake_path(&mut session, &in_pid, &in_pkt, now) {
+                            pending_plain.retain(|id| id != &in_pid);
+                            note_fake_path_destination(&mut session, &fake_remotes, &in_pid);
                             observe_client_fake_mss(
                                 &mut session,
                                 &fake_paths,
@@ -3276,36 +3288,42 @@ async fn run_client(
                             )
                             .await;
                         }
-                        drain_client_rx(
-                            &mut session,
-                            tun.as_deref(),
-                            &mut active_streams,
-                            bench,
-                            &mut bench_sent,
-                            &mut bench_rtts_ms,
-                            &mut bench_rx_bytes,
-                            now,
-                        )
-                        .await;
                         continue;
                     }
-                    if let Ok(in_pkt) = tls_in_rx.try_recv() {
-                        drained += 1;
-                        session.on_packet(&in_pkt, "tls", now);
-                        drain_client_rx(
+                    if session.on_packet(&in_pkt, &in_pid, now) {
+                        observe_client_fake_mss(
                             &mut session,
-                            tun.as_deref(),
-                            &mut active_streams,
-                            bench,
-                            &mut bench_sent,
-                            &mut bench_rtts_ms,
-                            &mut bench_rx_bytes,
-                            now,
+                            &fake_paths,
+                            &fake_remotes,
+                            &in_pid,
                         )
                         .await;
-                        continue;
                     }
-                    break;
+                    drain_client_rx(
+                        &mut session,
+                        tun.as_deref(),
+                        &mut active_streams,
+                        bench,
+                        &mut bench_sent,
+                        &mut bench_rtts_ms,
+                        &mut bench_rx_bytes,
+                        now,
+                    )
+                    .await;
+                }
+                for in_pkt in tls_batch {
+                    session.on_packet(&in_pkt, "tls", now);
+                    drain_client_rx(
+                        &mut session,
+                        tun.as_deref(),
+                        &mut active_streams,
+                        bench,
+                        &mut bench_sent,
+                        &mut bench_rtts_ms,
+                        &mut bench_rx_bytes,
+                        now,
+                    )
+                    .await;
                 }
                 flush_client_outbox(
                     &mut session,
@@ -4906,26 +4924,45 @@ mod cli_tests {
 
     #[tokio::test]
     async fn idle_ready_continuous_inbound_does_not_drain_unbounded() {
-        let (tx, mut rx) = mpsc::channel::<u8>(64);
-        for i in 0..40u8 {
-            tx.send(i).await.unwrap();
+        let (udp_tx, mut udp_rx) = mpsc::channel::<(String, Vec<u8>)>(256);
+        let (_tls_tx, mut tls_rx) = mpsc::channel::<Vec<u8>>(8);
+        let mut ticks = 0usize;
+        let mut committed = false;
+        for pass in 0..8u8 {
+            for i in 0..32u8 {
+                udp_tx
+                    .try_send(("udp-0".into(), vec![pass, i]))
+                    .expect("sustained input must stay queued");
+            }
+            let (udp, _tls, drained) =
+                take_idle_ready_batch(&mut udp_rx, &mut tls_rx, IDLE_READY_DRAIN_BATCH);
+            assert_eq!(drained, IDLE_READY_DRAIN_BATCH);
+            assert_eq!(udp.len(), IDLE_READY_DRAIN_BATCH);
+            assert_eq!(
+                idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, true),
+                IdleReadyDrainDecision::Continue
+            );
+            ticks += 1;
         }
-        let mut drained = 0usize;
-        while drained < IDLE_READY_DRAIN_BATCH {
-            if rx.try_recv().is_ok() {
-                drained += 1;
-            } else {
-                break;
+        assert_eq!(ticks, 8, "event loop must keep making progress");
+        assert!(!committed, "sustained input must defer commit");
+
+        loop {
+            let (_udp, _tls, drained) =
+                take_idle_ready_batch(&mut udp_rx, &mut tls_rx, IDLE_READY_DRAIN_BATCH);
+            match idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, true) {
+                IdleReadyDrainDecision::Continue => continue,
+                IdleReadyDrainDecision::Commit => {
+                    committed = true;
+                    break;
+                }
+                IdleReadyDrainDecision::Abort => panic!("drained idle queue must commit"),
             }
         }
-        assert_eq!(drained, IDLE_READY_DRAIN_BATCH);
-        assert!(
-            rx.try_recv().is_ok(),
-            "bounded drain must leave remaining frames queued for the event loop"
-        );
+        assert!(committed);
         assert_eq!(
-            idle_ready_drain_decision(drained, IDLE_READY_DRAIN_BATCH, true),
-            IdleReadyDrainDecision::Continue
+            idle_ready_drain_decision(0, IDLE_READY_DRAIN_BATCH, false),
+            IdleReadyDrainDecision::Abort
         );
     }
 
