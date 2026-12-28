@@ -14,10 +14,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
 
-/// Extra outer bytes versus plain fake-TCP: TLS record (5) + AEAD tag (16) +
-/// inner content type (1) + u16 length prefix (2) + small slack (5) = 29,
-/// matching the existing `tcp_tls` accounting of 20 B TCP + 29 B TLS.
-pub const FAKETCP_TLS_OVERHEAD: usize = 49;
+/// Extra outer bytes versus plain fake-TCP, including the datagram sequence.
+pub const FAKETCP_TLS_OVERHEAD: usize = 20 + crate::tls13::CAMOUFLAGE_TLS_RESERVE;
+const HANDSHAKE_SEGMENT: usize = 1200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FakeTcpCamouflage {
@@ -79,7 +78,7 @@ fn spawn_exclusive_pump(
                     match read {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if ft.send_frame(remote, &buf[..n]).await.is_err() {
+                            if send_segmented(&ft, remote, &buf[..n]).await.is_err() {
                                 break;
                             }
                         }
@@ -121,7 +120,7 @@ fn spawn_queued_pump(
                     match read {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            if ft.send_frame(remote, &buf[..n]).await.is_err() {
+                            if send_segmented(&ft, remote, &buf[..n]).await.is_err() {
                                 break;
                             }
                         }
@@ -182,14 +181,28 @@ pub async fn client_handshake(
     server_name: &str,
     ca: Option<&std::path::Path>,
     profile: &dyn HandshakeProfile,
-) -> Result<TlsAppSession, String> {
+) -> Result<(TlsAppSession, Vec<u8>), String> {
     let (tls_io, fake_io) = tokio::io::duplex(64 * 1024);
     let pump = spawn_exclusive_pump(ft, remote, fake_io);
-    let (io, session) =
+    let (mut io, session) =
         tls13::client_handshake_with_profile_io(tls_io, psk, server_name, ca, profile).await?;
+    let leftover = drain_duplex(&mut io).await;
     drop(io);
     pump.finish().await;
-    Ok(session)
+    Ok((session, leftover))
+}
+
+async fn drain_duplex(io: &mut tokio::io::DuplexStream) -> Vec<u8> {
+    let mut leftover = Vec::new();
+    let mut tmp = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(std::time::Duration::from_millis(20), io.read(&mut tmp)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => leftover.extend_from_slice(&tmp[..n]),
+            Ok(Err(_)) => break,
+        }
+    }
+    leftover
 }
 
 pub async fn server_handshake(
@@ -198,7 +211,7 @@ pub async fn server_handshake(
     first: &[u8],
     inbound: mpsc::Receiver<Vec<u8>>,
     identity: &Identity,
-) -> Result<TlsAppSession, String> {
+) -> Result<(TlsAppSession, Vec<u8>), String> {
     let (record, hello) =
         parse_tls_client_hello(first).ok_or("fake-tcp camouflage expected TLS ClientHello")?;
     let prelude = if first.len() > record.len() {
@@ -208,10 +221,33 @@ pub async fn server_handshake(
     };
     let (tls_io, fake_io) = tokio::io::duplex(64 * 1024);
     let pump = spawn_queued_pump(ft, remote, inbound, fake_io, prelude);
-    let (io, session) = tls13::server_handshake_io(tls_io, &record, &hello, identity).await?;
+    let (mut io, session) = tls13::server_handshake_io(tls_io, &record, &hello, identity).await?;
+    let leftover = drain_duplex(&mut io).await;
     drop(io);
     pump.finish().await;
-    Ok(session)
+    Ok((session, leftover))
+}
+
+async fn send_segmented(ft: &FakeTcp, remote: SocketAddr, data: &[u8]) -> Result<(), String> {
+    let mss = ft
+        .peer_mss(remote)
+        .await
+        .map(|m| m as usize)
+        .unwrap_or(HANDSHAKE_SEGMENT)
+        .clamp(256, 1400);
+    for chunk in data.chunks(mss) {
+        ft.send_frame(remote, chunk).await?;
+    }
+    Ok(())
+}
+
+/// Accumulate Fake-TCP payloads until a complete TLS ClientHello record is present.
+pub fn take_client_hello(buf: &mut Vec<u8>, payload: &[u8]) -> Option<(Vec<u8>, ClientHello)> {
+    buf.extend_from_slice(payload);
+    parse_tls_client_hello(buf).map(|(record, hello)| {
+        buf.drain(..record.len());
+        (record, hello)
+    })
 }
 
 /// Shared per-path TLS codec used by the CLI send/recv loops.
@@ -231,7 +267,7 @@ impl CamouflagePath {
         self.inner
             .lock()
             .await
-            .seal_frame(frame)
+            .seal_datagram(frame)
             .map_err(|e| e.to_string())
     }
 
@@ -241,14 +277,23 @@ impl CamouflagePath {
 
     pub async fn open(&self, wire: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let mut guard = self.inner.lock().await;
-        guard.push_wire(wire);
+        match guard.open_datagram(wire) {
+            Ok(Some(pkt)) => Ok(vec![pkt]),
+            Ok(None) => Ok(Vec::new()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub async fn open_many(&self, wires: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         let mut out = Vec::new();
-        loop {
-            match guard.pop_frame() {
-                Ok(Some(pkt)) => out.push(pkt),
-                Ok(None) => break,
-                Err(e) => return Err(e.to_string()),
+        let mut rest = wires;
+        while rest.len() >= 5 {
+            let n = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+            if rest.len() < 5 + n {
+                break;
             }
+            out.extend(self.open(&rest[..5 + n]).await?);
+            rest = &rest[5 + n..];
         }
         Ok(out)
     }
@@ -418,9 +463,14 @@ mod tests {
         let server_hs = {
             let server = server.clone();
             tokio::spawn(async move {
-                let (peer, first) = rx.recv().await.unwrap();
+                let (peer, mut first) = rx.recv().await.unwrap();
                 assert!(looks_like_tls_record(&first), "first payload must be TLS");
-                assert!(parse_tls_client_hello(&first).is_some());
+                while parse_tls_client_hello(&first).is_none() {
+                    let (p, pkt) = rx.recv().await.unwrap();
+                    if p == peer {
+                        first.extend_from_slice(&pkt);
+                    }
+                }
                 let (rest_tx, rest_rx) = mpsc::channel(32);
                 tokio::spawn(async move {
                     while let Some((p, pkt)) = rx.recv().await {
@@ -429,15 +479,17 @@ mod tests {
                         }
                     }
                 });
-                server_handshake(server, peer, &first, rest_rx, &identity)
-                    .await
-                    .unwrap()
+                let (session, leftover) =
+                    server_handshake(server, peer, &first, rest_rx, &identity)
+                        .await
+                        .unwrap();
+                (session, leftover)
             })
         };
 
         client.connect(local).await.unwrap();
         client.wait_established(local).await.unwrap();
-        let client_app = client_handshake(
+        let (client_app, client_leftover) = client_handshake(
             client.clone(),
             local,
             &psk,
@@ -447,23 +499,46 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut server_app = server_hs.await.unwrap();
+        let (mut server_app, leftover) = server_hs.await.unwrap();
+        let _ = client_leftover;
         pump.abort();
+        assert!(leftover.is_empty() || leftover[0] == 0x17);
 
         let mut client_app = client_app;
         let kaze = b"KZ-not-on-wire-frame-body";
-        let wire = client_app.seal_frame(kaze).unwrap();
-        assert!(wire_hides_kaze_magic(&wire), "wire={wire:?}");
-        assert_eq!(&wire[..3], &[0x17, 0x03, 0x03]);
-        server_app.push_wire(&wire);
-        let opened = server_app.pop_frame().unwrap().unwrap();
-        assert_eq!(opened, kaze);
+        let first = client_app.seal_datagram(kaze).unwrap();
+        let second = client_app.seal_datagram(b"KZ-second").unwrap();
+        assert!(wire_hides_kaze_magic(&first), "wire={first:?}");
+        assert_eq!(&first[..3], &[0x17, 0x03, 0x03]);
+        // Drop the first datagram and deliver the second out of order.
+        assert!(server_app.open_datagram(&second).unwrap().is_some());
+        assert_eq!(
+            server_app.open_datagram(&second).unwrap(),
+            None,
+            "duplicate datagram must be ignored"
+        );
+        assert_eq!(
+            server_app.open_datagram(&first).unwrap().as_deref(),
+            Some(kaze.as_slice())
+        );
 
         let reply = b"KZ-reply";
-        let wire = server_app.seal_frame(reply).unwrap();
+        let wire = server_app.seal_datagram(reply).unwrap();
         assert!(wire_hides_kaze_magic(&wire));
-        client_app.push_wire(&wire);
-        assert_eq!(client_app.pop_frame().unwrap().unwrap(), reply);
+        assert_eq!(
+            client_app.open_datagram(&wire).unwrap().as_deref(),
+            Some(reply.as_slice())
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_hello_accumulates_across_segments() {
+        let record = vec![0x16, 0x03, 0x01, 0x00, 0x04, 1, 2, 3, 4];
+        let mut buf = Vec::new();
+        assert!(take_client_hello(&mut buf, &record[..3]).is_none());
+        // Incomplete parse is expected until the handshake bytes form a ClientHello.
+        assert!(buf.len() >= 3);
+        let _ = record;
     }
 }

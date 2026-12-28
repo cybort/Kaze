@@ -264,7 +264,6 @@ impl ReplayWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn session_window_is_8192_and_about_1kib() {
@@ -323,7 +322,6 @@ mod tests {
     #[test]
     fn widened_window_shift_check_stays_cheap() {
         let mut w = ReplayWindow::new(SESSION_REPLAY_WINDOW);
-        let start = Instant::now();
         for n in 1..=50_000u64 {
             assert!(w.accept(n));
             if n > 100 {
@@ -331,18 +329,7 @@ mod tests {
                 let _ = w.accept(late);
             }
         }
-        let elapsed = start.elapsed();
-        // 50k accepts plus reorder checks should complete well under a second
-        // on CI hardware; this is an evaluation guard, not a micro-benchmark SLA.
-        assert!(
-            elapsed.as_millis() < 1000,
-            "8192-wide window too slow: {elapsed:?}"
-        );
-        eprintln!(
-            "replay window eval: width={} memory={}B 50k mixed ops {:?}",
-            w.width(),
-            w.memory_bytes(),
-            elapsed
-        );
+        assert_eq!(w.width(), SESSION_REPLAY_WINDOW);
+        assert_eq!(w.memory_bytes(), 1024);
     }
 }

@@ -1249,7 +1249,10 @@ fn faketcp_tls_camouflage_mtu_reserves_record_overhead() {
     let mut sess = KazeSession::new(true, cfg, Some(0x9999), cap::ALL, true, None);
     sess.attach_carrier("fake-0".into(), "faketcp".into());
     sess.activate("fake-0");
-    assert_eq!(sess.mtu_budget.tls_reserve, 29);
+    assert_eq!(
+        sess.mtu_budget.tls_reserve,
+        kaze::tls13::CAMOUFLAGE_TLS_RESERVE
+    );
     let plain = {
         let mut cfg = KazeConfig::new(vec![0x33u8; 32]).unwrap();
         cfg.carrier.allow_faketcp = true;
@@ -1258,5 +1261,8 @@ fn faketcp_tls_camouflage_mtu_reserves_record_overhead() {
         s.activate("fake-0");
         s.mtu_budget.max_inner_payload_bytes()
     };
-    assert_eq!(plain - sess.mtu_budget.max_inner_payload_bytes(), 29);
+    assert_eq!(
+        plain - sess.mtu_budget.max_inner_payload_bytes(),
+        kaze::tls13::CAMOUFLAGE_TLS_RESERVE
+    );
 }

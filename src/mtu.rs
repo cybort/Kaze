@@ -401,16 +401,17 @@ mod tests {
     #[test]
     fn faketcp_tls_camouflage_reserves_record_overhead() {
         let plain = MtuBudget::compute("faketcp", 1450, 20, 16).unwrap();
-        let tls = plain.clone().with_tls_reserve(29).unwrap();
+        let reserve = crate::tls13::CAMOUFLAGE_TLS_RESERVE;
+        let tls = plain.clone().with_tls_reserve(reserve).unwrap();
         assert_eq!(plain.carrier_header, 20);
-        assert_eq!(tls.tls_reserve, 29);
+        assert_eq!(tls.tls_reserve, reserve);
         assert_eq!(
             plain.max_inner_payload_bytes() - tls.max_inner_payload_bytes(),
-            29
+            reserve
         );
         assert_eq!(
             tls.wire_size_for_inner(100, 0) - plain.wire_size_for_inner(100, 0),
-            29
+            reserve
         );
         // Peer MSS still maps through the TCP header, not the inner TLS reserve.
         assert_eq!(tls.pmtu_for_peer_mss(1300), 1340);

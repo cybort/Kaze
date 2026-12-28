@@ -63,7 +63,12 @@ pub fn spawn_faketcp(
             let _ = ft.close_conn(peer).await;
             return;
         };
-        let _ = splice_faketcp(ft, peer, first, dest, inbound).await;
+        if splice_faketcp(ft.clone(), peer, first, dest, inbound)
+            .await
+            .is_err()
+        {
+            let _ = ft.close_conn(peer).await;
+        }
     });
 }
 
@@ -72,15 +77,32 @@ pub async fn splice_faketcp(
     peer: SocketAddr,
     first: Vec<u8>,
     dest: String,
-    mut inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), String> {
-    let mut outbound = connect_fallback_tcp(&dest).await?;
-    outbound
-        .write_all(&first)
+    let idle = std::time::Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + idle;
+    let result = splice_faketcp_inner(ft.clone(), peer, first, dest, inbound, deadline).await;
+    let _ = ft.close_conn(peer).await;
+    result
+}
+
+async fn splice_faketcp_inner(
+    ft: std::sync::Arc<crate::faketcp::FakeTcp>,
+    peer: SocketAddr,
+    first: Vec<u8>,
+    dest: String,
+    mut inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    deadline: tokio::time::Instant,
+) -> Result<(), String> {
+    let mut outbound = tokio::time::timeout_at(deadline, connect_fallback_tcp(&dest))
         .await
+        .map_err(|_| "fallback connect timed out".to_string())??;
+    tokio::time::timeout_at(deadline, outbound.write_all(&first))
+        .await
+        .map_err(|_| "fallback write timed out".to_string())?
         .map_err(|e| format!("fallback write: {e}"))?;
     let idle = std::time::Duration::from_secs(30);
-    let mut buf = vec![0u8; 16384];
+    let mut buf = vec![0u8; 1400];
     loop {
         tokio::select! {
             biased;
@@ -100,7 +122,12 @@ pub async fn splice_faketcp(
                         if pkt.len() > 16384 {
                             break;
                         }
-                        if outbound.write_all(&pkt).await.is_err() {
+                        if tokio::time::timeout(idle, outbound.write_all(&pkt))
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .is_none()
+                        {
                             break;
                         }
                     }
@@ -110,7 +137,6 @@ pub async fn splice_faketcp(
         }
     }
     let _ = outbound.shutdown().await;
-    let _ = ft.close_conn(peer).await;
     Ok(())
 }
 

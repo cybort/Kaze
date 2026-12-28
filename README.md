@@ -75,7 +75,7 @@ Linux 客户端支持通过透明代理自动截流并经 `DIAL<host:port>` 交�
 
 服务端可用 `--outbound-ip 192.0.2.10` 为固定转发和 DIAL 的目标 TCP 连接指定本机源地址，请换成实际地址。绑定失败或目标地址族不匹配时连接失败。此选项不指定网卡索引，不改变 DNS、TUN 和隧道监听地址，具体出口由系统路由决定。
 
-客户端 `--server` / `--tls-server` 可以省略端口：`example.com`、`1.2.3.4`、`[2001:db8::1]` 默认连 443；显式 `host:port` 与端口段解析保持不变。主机名远端默认每 60 秒重新解析（`--dns-refresh-secs` / `KAZE_DNS_REFRESH_SECS`，`0` 关闭）。若新结果仍包含当前 IP 则不切换；解析失败只记日志并保留现有对端。解析结果不再包含当前 IP 时，客户端在不拆除会话的前提下更新 UDP 对端或重建 fake-TCP 路径。
+客户端 `--server` / `--tls-server` 可以省略端口：`example.com`、`1.2.3.4`、`[2001:db8::1]` 默认连 443，QUIC 客户端同样适用；显式 `host:port` 与端口段解析保持不变。主机名远端默认每 60 秒重新解析（`--dns-refresh-secs` / `KAZE_DNS_REFRESH_SECS`，`0` 关闭）。若新结果仍包含当前 IP 则不切换；解析失败只记日志并保留现有对端。解析结果不再包含当前 IP 时，客户端在不拆除会话的前提下更新 UDP 对端或重建 fake-TCP 路径。
 
 `--outbound-interface <iface>`（或 `KAZE_OUTBOUND_INTERFACE`）把出站 UDP、TCP/TLS、用户态/原始 fake-TCP 以及 fallback 出站套接字绑到指定网卡。Linux 使用 `SO_BINDTODEVICE`（通常需要 `CAP_NET_RAW`），macOS/BSD 使用 `IP_BOUND_IF` / `IPV6_BOUND_IF`，Windows 使用接口索引或友好名配合 `IP_UNICAST_IF` / `IPV6_UNICAST_IF`。接口不存在、权限不足，或与 `--outbound-ip` 地址不属于同一接口时，进程会给出明确错误并退出。
 

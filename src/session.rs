@@ -421,8 +421,12 @@ impl KazeSession {
             self.cfg.mtu.obfs_reserve_bytes,
         ) {
             if kind == "faketcp" && self.cfg.mtu.faketcp_tls_camouflage {
-                if let Ok(adjusted) = b.clone().with_tls_reserve(29) {
-                    b = adjusted;
+                match b
+                    .clone()
+                    .with_tls_reserve(crate::tls13::CAMOUFLAGE_TLS_RESERVE)
+                {
+                    Ok(adjusted) => b = adjusted,
+                    Err(_) => return,
                 }
             }
             if let Some(mss) = self.peer_mss {
@@ -433,6 +437,24 @@ impl KazeSession {
             }
             self.mtu_budget = b;
         }
+    }
+
+    fn stream_chunk_budget(&self) -> usize {
+        let mut budget = self.mtu_budget.max_inner_payload_bytes().max(1);
+        if self.cfg.mtu.faketcp_tls_camouflage {
+            if let Ok(plain) = MtuBudget::compute_with_obfs(
+                "faketcp",
+                self.cfg.mtu.outer_pmtu,
+                self.cfg.mtu.ip_header_bytes,
+                self.cfg.mtu.pad_reserve_bytes,
+                self.cfg.mtu.obfs_reserve_bytes,
+            ) {
+                if let Ok(tls) = plain.with_tls_reserve(crate::tls13::CAMOUFLAGE_TLS_RESERVE) {
+                    budget = budget.min(tls.max_inner_payload_bytes().max(1));
+                }
+            }
+        }
+        budget
     }
 
     /// Apply a passively learned peer TCP MSS to this session's MTU budget.
@@ -1047,16 +1069,16 @@ impl KazeSession {
                 .select_pinned_path(current_pin.as_deref(), &mut self.metrics)
         };
         let Some(pid) = chosen else { return false };
+        let chunk_sz = self.stream_chunk_budget();
+        let writable = self.carriers.get(&pid).map(|c| c.writable).unwrap_or(false);
+        if !writable {
+            return false;
+        }
         let st = self.streams.get_mut(&stream_id).unwrap();
         st.pinned_path_id = Some(pid.clone());
         if st.failed {
             return false;
         }
-        let writable = self.carriers.get(&pid).map(|c| c.writable).unwrap_or(false);
-        if !writable {
-            return false;
-        }
-        let chunk_sz = self.mtu_budget.max_inner_payload_bytes();
         let count = if data.is_empty() {
             1
         } else {
@@ -2040,10 +2062,13 @@ impl KazeSession {
                     frag_total: 1,
                     pad_len: 0,
                 };
-                let payload = &self.streams[&sid].in_flight[&seq].payload;
+                let payload = self.streams[&sid].in_flight[&seq].payload.clone();
+                if payload.len() > self.mtu_budget.max_inner_payload_bytes() {
+                    continue;
+                }
                 let mut body = Vec::with_capacity(BEARER_HEADER_SIZE + payload.len());
                 body.extend_from_slice(&bh.pack());
-                body.extend_from_slice(payload);
+                body.extend_from_slice(&payload);
                 if self
                     .send_encrypted(MsgType::DataStream, &body, &alt, now, "payload", false)
                     .is_none()
@@ -2139,7 +2164,10 @@ impl KazeSession {
         let Some(size) = self.prober.next_probe_size(&self.mtu_budget, now) else {
             return;
         };
-        let overhead = self.mtu_budget.ip_header + self.mtu_budget.carrier_header + 40;
+        let overhead = self.mtu_budget.ip_header
+            + self.mtu_budget.carrier_header
+            + self.mtu_budget.tls_reserve
+            + 40;
         if size <= overhead || 128 <= overhead {
             return;
         }

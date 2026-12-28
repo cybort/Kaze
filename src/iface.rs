@@ -66,13 +66,28 @@ pub fn bind_socket(sock: &socket2::Socket, ipv6: bool) -> Result<(), String> {
 }
 
 pub fn bind_udp_std(sock: &std::net::UdpSocket) -> Result<(), String> {
-    let ipv6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    let ipv6 = sock
+        .local_addr()
+        .map_err(|e| format!("udp local addr: {e}"))?
+        .is_ipv6();
     let s = socket2::SockRef::from(sock);
     bind_socket_ref(&s, ipv6)
 }
 
 pub fn bind_tcp_std(sock: &std::net::TcpStream) -> Result<(), String> {
-    let ipv6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    let ipv6 = sock
+        .local_addr()
+        .map_err(|e| format!("tcp local addr: {e}"))?
+        .is_ipv6();
+    let s = socket2::SockRef::from(sock);
+    bind_socket_ref(&s, ipv6)
+}
+
+pub fn bind_std_udp(sock: &std::net::UdpSocket) -> Result<(), String> {
+    let ipv6 = sock
+        .local_addr()
+        .map_err(|e| format!("udp local addr: {e}"))?
+        .is_ipv6();
     let s = socket2::SockRef::from(sock);
     bind_socket_ref(&s, ipv6)
 }
@@ -94,15 +109,14 @@ pub async fn connect_tcp_bound(remote: SocketAddr) -> std::io::Result<tokio::net
     } else {
         tokio::net::TcpSocket::new_v6()?
     };
-    bind_tcp_socket(&socket)?;
+    bind_tcp_socket(&socket, remote.is_ipv6())?;
     socket.connect(remote).await
 }
 
-pub fn bind_tcp_socket(socket: &tokio::net::TcpSocket) -> std::io::Result<()> {
+pub fn bind_tcp_socket(socket: &tokio::net::TcpSocket, ipv6: bool) -> std::io::Result<()> {
     let Some(name) = outbound_interface() else {
         return Ok(());
     };
-    let ipv6 = socket.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
     bind_socket_to_iface_tokio(socket, name, ipv6).map_err(|e| std::io::Error::other(e))
 }
 
@@ -118,7 +132,10 @@ pub fn bind_tokio_udp(sock: &tokio::net::UdpSocket) -> Result<(), String> {
     let Some(name) = outbound_interface() else {
         return Ok(());
     };
-    let ipv6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    let ipv6 = sock
+        .local_addr()
+        .map_err(|e| format!("udp local addr: {e}"))?
+        .is_ipv6();
     bind_tokio_udp_iface(sock, name, ipv6)
 }
 
@@ -498,13 +515,15 @@ fn windows_adapters() -> Result<Vec<(u32, String)>, String> {
         let idx = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
         let mut name = String::new();
         if !adapter.FriendlyName.is_null() {
+            let mut units = Vec::new();
             let mut p = adapter.FriendlyName;
             unsafe {
                 while *p != 0 {
-                    name.push(char::from_u32(*p as u32).unwrap_or('?'));
+                    units.push(*p);
                     p = p.add(1);
                 }
             }
+            name = String::from_utf16_lossy(&units);
         }
         if name.is_empty() && !adapter.AdapterName.is_null() {
             let c = unsafe { std::ffi::CStr::from_ptr(adapter.AdapterName as *const i8) };
