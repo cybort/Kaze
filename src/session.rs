@@ -563,6 +563,11 @@ impl KazeSession {
     // ------------------------------------------------------------------
     // 4-Way Authenticated Handshake (Kaze v2)
     // ------------------------------------------------------------------
+    /// Cached client hello, including after the handshake has completed.
+    pub fn cached_handshake_init(&self) -> Option<Vec<u8>> {
+        self.hello.clone()
+    }
+
     pub fn build_handshake_init(&mut self) -> Result<Vec<u8>, &'static str> {
         if !self.is_client || self.handshake_complete {
             return Err("invalid state for handshake init");
@@ -591,6 +596,17 @@ impl KazeSession {
 
     pub fn handle_handshake_init(&mut self, raw: &[u8]) -> Result<Vec<u8>, &'static str> {
         let hdr = SessionHeader::unpack(raw)?;
+        if self.handshake_complete
+            && !self.is_client
+            && hdr.msg_type == MsgType::HandshakeInit
+            && raw.len() == 108
+            && self.hello.as_deref() == Some(raw)
+        {
+            return self
+                .response
+                .clone()
+                .ok_or("missing HANDSHAKE_RESP for path refresh");
+        }
         if self.is_client
             || self.handshake_complete
             || hdr.msg_type != MsgType::HandshakeInit

@@ -21,6 +21,7 @@ impl Dispatch {
             StreamEvent::Read(id, v, c) => (id, v, Some(c)),
             StreamEvent::Data(id, v) => (id, v, None),
             StreamEvent::Closed(id) => (id, Vec::new(), None),
+            StreamEvent::Abort(_, _) => return,
         };
         let q = self.queues.entry(sid).or_default();
         if q.is_empty() {

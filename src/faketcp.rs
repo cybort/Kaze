@@ -661,6 +661,7 @@ pub struct FakeTcp {
     wire: Wire,
     inbox: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
     closed: std::sync::Mutex<Vec<SocketAddr>>,
+    deferred_close: std::sync::Mutex<Vec<SocketAddr>>,
     close_notify: tokio::sync::Notify,
     #[cfg(test)]
     fail_sends: AtomicBool,
@@ -780,6 +781,7 @@ impl FakeTcp {
             wire,
             inbox: Mutex::new(rx),
             closed: std::sync::Mutex::new(Vec::new()),
+            deferred_close: std::sync::Mutex::new(Vec::new()),
             close_notify: tokio::sync::Notify::new(),
             #[cfg(test)]
             fail_sends: AtomicBool::new(false),
@@ -1017,7 +1019,27 @@ impl FakeTcp {
         self.close_notify.notified().await;
     }
 
+    fn defer_close(&self, peer: SocketAddr) {
+        if let Ok(mut deferred) = self.deferred_close.lock() {
+            if !deferred.contains(&peer) {
+                deferred.push(peer);
+            }
+        }
+    }
+
+    fn flush_deferred_closes(&self) {
+        let pending = self
+            .deferred_close
+            .lock()
+            .map(|mut deferred| deferred.drain(..).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for peer in pending {
+            self.note_closed(peer);
+        }
+    }
+
     pub async fn recv_frame(&self) -> Result<(SocketAddr, Vec<u8>), String> {
+        self.flush_deferred_closes();
         loop {
             let (peer, raw) = self
                 .inbox
@@ -1318,11 +1340,15 @@ impl FakeTcp {
                         }
                     }
                 }
+                if let Some(item) = delivered {
+                    // Deliver the FIN payload before retiring the application route.
+                    if let Some(peer) = closed_peer {
+                        self.defer_close(peer);
+                    }
+                    return Ok(item);
+                }
                 if let Some(peer) = closed_peer {
                     self.note_closed(peer);
-                }
-                if let Some(item) = delivered {
-                    return Ok(item);
                 }
                 continue;
             }

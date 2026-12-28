@@ -154,6 +154,67 @@ async fn bind_client_fake(
     Ok((Arc::new(ft), guard))
 }
 
+struct DnsFakeReady {
+    pid: String,
+    old_remote: SocketAddr,
+    next: SocketAddr,
+    ft: Arc<kaze::faketcp::FakeTcp>,
+    guard: kaze::firewall::FirewallGuard,
+    path: Option<kaze::camouflage::CamouflagePath>,
+    frames: Vec<Vec<u8>>,
+}
+
+enum DnsFakeMsg {
+    Ready(DnsFakeReady),
+    Done {
+        switched: bool,
+        new_ip: std::net::IpAddr,
+    },
+}
+
+async fn prepare_fake_replacement(
+    ft: Arc<kaze::faketcp::FakeTcp>,
+    next: SocketAddr,
+    camouflage: kaze::camouflage::FakeTcpCamouflage,
+    hello: Option<&[u8]>,
+    psk: &[u8],
+    server_name: &str,
+    ca: Option<&std::path::Path>,
+    profile: &dyn kaze::HandshakeProfile,
+) -> Result<(Option<kaze::camouflage::CamouflagePath>, Vec<Vec<u8>>), String> {
+    ft.connect(next).await?;
+    ft.wait_established(next).await?;
+    if !camouflage.enabled() {
+        let hello = hello.ok_or("missing handshake init for path refresh")?;
+        ft.send_frame(next, hello).await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Err("path refresh handshake timeout".into());
+            }
+            let (_, pkt) = tokio::time::timeout(left, ft.recv_frame())
+                .await
+                .map_err(|_| "path refresh handshake timeout".to_string())??;
+            if SessionHeader::unpack(&pkt)
+                .ok()
+                .is_some_and(|h| h.msg_type == MsgType::HandshakeResp)
+            {
+                return Ok((None, Vec::new()));
+            }
+        }
+    }
+    let (app, leftover) = tokio::time::timeout(
+        Duration::from_secs(10),
+        kaze::camouflage::client_handshake(ft.clone(), next, psk, server_name, ca, profile),
+    )
+    .await
+    .map_err(|_| "TLS handshake timeout".to_string())??;
+    let path = kaze::camouflage::CamouflagePath::new(app);
+    let frames = path.open_many(&leftover).await?;
+    Ok((Some(path), frames))
+}
+
 fn spawn_fake_recv(
     ft: Arc<kaze::faketcp::FakeTcp>,
     pid: String,
@@ -758,12 +819,6 @@ async fn demux_server_faketcp(
             frame = ft.recv_frame() => frame,
         };
         let Ok((peer, pkt)) = incoming else { break };
-        for closed in ft.take_closed() {
-            routes.remove(&closed);
-            kaze_peers.remove(&closed);
-            hello_bufs.remove(&closed);
-            fake_camo.lock().await.remove(&(pid.clone(), closed));
-        }
         if let Some(route) = routes.get(&peer) {
             match route.tx.try_send(pkt) {
                 Ok(()) => {}
@@ -796,11 +851,23 @@ async fn demux_server_faketcp(
                     .await;
                 }
             }
+            for closed in ft.take_closed() {
+                routes.remove(&closed);
+                kaze_peers.remove(&closed);
+                hello_bufs.remove(&closed);
+                fake_camo.lock().await.remove(&(pid.clone(), closed));
+            }
             continue;
         }
         if kaze_peers.contains_key(&peer) {
             if tx.send((pid.clone(), peer, pkt)).await.is_err() {
                 return;
+            }
+            for closed in ft.take_closed() {
+                routes.remove(&closed);
+                kaze_peers.remove(&closed);
+                hello_bufs.remove(&closed);
+                fake_camo.lock().await.remove(&(pid.clone(), closed));
             }
             continue;
         }
@@ -821,6 +888,12 @@ async fn demux_server_faketcp(
             pkt,
         )
         .await;
+        for closed in ft.take_closed() {
+            routes.remove(&closed);
+            kaze_peers.remove(&closed);
+            hello_bufs.remove(&closed);
+            fake_camo.lock().await.remove(&(pid.clone(), closed));
+        }
     }
 }
 
@@ -1148,6 +1221,7 @@ enum StreamEvent {
     Read(u32, Vec<u8>, tokio::sync::OwnedSemaphorePermit),
     Data(u32, Vec<u8>),
     Closed(u32),
+    Abort(u32, std::net::TcpStream),
 }
 
 mod dispatch;
@@ -1814,6 +1888,14 @@ async fn run_server(
                 for st in sessions.values_mut() {
                     while st.pending.room(){
                         let Ok(ev)=st.stream_ev_rx.try_recv() else {break};
+                        if let StreamEvent::Abort(sid, sock) = ev {
+                            if let Some(entry) = st.streams.get_mut(&sid) {
+                                entry.abort_tcp = Some(sock);
+                            } else {
+                                let _ = sock.shutdown(Shutdown::Both);
+                            }
+                            continue;
+                        }
                         st.pending.push(ev);
                     }
                     st.pending.pump(&mut st.session,now);
@@ -1948,7 +2030,11 @@ async fn flush_server_session(
                                     let _ =
                                         ev_tx.send(StreamEvent::Data(sid, socks_reply(0))).await;
                                 }
-                                spawn_tcp_bridge(sid, tcp, rx_from_tunnel, ev_tx);
+                                if let Some(abort) =
+                                    spawn_tcp_bridge(sid, tcp, rx_from_tunnel, ev_tx.clone())
+                                {
+                                    let _ = ev_tx.send(StreamEvent::Abort(sid, abort)).await;
+                                }
                             }
                             _ => {
                                 if dial {
@@ -2603,6 +2689,8 @@ async fn run_client(
         let dns_enabled = dns_refresh_secs > 0 && ports::remote_is_hostname(&server);
         let mut dns_tick = tokio::time::interval(Duration::from_secs(dns_refresh_secs.max(1)));
         dns_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (dns_tx, mut dns_rx) = mpsc::channel::<DnsFakeMsg>(16);
+        let mut dns_busy = false;
 
         loop {
             if bench {
@@ -2774,7 +2862,47 @@ async fn run_client(
                     if now-last_save>=10.0{session.save_path_memory(&server, &net_fp, wall_secs());last_save=now;}
                     flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now, &fake_camo).await;
                 }
-                _ = dns_tick.tick(), if dns_enabled => {
+                Some(msg) = dns_rx.recv() => {
+                    match msg {
+                        DnsFakeMsg::Ready(ready) => {
+                            if let Some(handle) = fake_rx.remove(&ready.pid) {
+                                handle.abort();
+                                let _ = handle.await;
+                            }
+                            if let Some(old) = fake_paths.insert(ready.pid.clone(), ready.ft.clone()) {
+                                let _ = old.close_conn(ready.old_remote).await;
+                            }
+                            client_guards.insert(ready.pid.clone(), ready.guard);
+                            fake_remotes.insert(ready.pid.clone(), ready.next);
+                            if let Some(mss) = ready.ft.peer_mss(ready.next).await {
+                                session.observe_peer_mss(mss);
+                            }
+                            if let Some(path) = &ready.path {
+                                fake_camo.insert(ready.pid.clone(), path.clone());
+                            }
+                            fake_rx.insert(
+                                ready.pid.clone(),
+                                spawn_fake_recv(
+                                    ready.ft,
+                                    ready.pid,
+                                    udp_in_tx.clone(),
+                                    ready.path,
+                                    ready.frames,
+                                ),
+                            );
+                        }
+                        DnsFakeMsg::Done { switched, new_ip } => {
+                            dns_busy = false;
+                            if switched {
+                                dns_retry = None;
+                                session.network_changed();
+                            } else {
+                                dns_retry = Some(new_ip);
+                            }
+                        }
+                    }
+                }
+                _ = dns_tick.tick(), if dns_enabled && !dns_busy => {
                     match ports::resolve_all(&server, Some(ports::DEFAULT_REMOTE_PORT)).await {
                         Ok(resolved) => {
                             let ips: Vec<_> = {
@@ -2786,25 +2914,28 @@ async fn run_client(
                                 }
                                 v
                             };
-                            let active = udp_sockets
-                                .iter()
-                                .find(|(pid, _)| pid.starts_with("udp-"))
-                                .and_then(|(_, s)| s.peer_addr().ok())
-                                .map(|a| a.ip())
-                                .or_else(|| fake_remotes.values().next().map(|a| a.ip()));
-                            let switch_to = dns_retry.or_else(|| {
-                                active.and_then(|active_ip| ports::dns_switch_target(active_ip, &ips))
-                            });
+                            let mut current_ips = Vec::new();
+                            for (pid, sock) in &udp_sockets {
+                                if pid.starts_with("udp-") {
+                                    if let Ok(peer) = sock.peer_addr() {
+                                        current_ips.push(peer.ip());
+                                    }
+                                }
+                            }
+                            current_ips.extend(fake_remotes.values().map(|addr| addr.ip()));
+                            let stale = current_ips.iter().any(|ip| !ips.contains(ip));
+                            let switch_to = if let Some(retry) = dns_retry {
+                                Some(retry)
+                            } else if stale {
+                                ips.first().copied()
+                            } else {
+                                None
+                            };
                             if let Some(new_ip) = switch_to {
                                 if dns_retry.is_some() && !ips.contains(&new_ip) {
                                     dns_retry = None;
                                 } else {
-                                    eprintln!(
-                                        "[kaze] DNS hot-switch {} -> {new_ip} for {server}",
-                                        active
-                                            .map(|ip| ip.to_string())
-                                            .unwrap_or_else(|| "unknown".into())
-                                    );
+                                    eprintln!("[kaze] DNS hot-switch -> {new_ip} for {server}");
                                     let mut switched = true;
                                     let udp_pids: Vec<String> = udp_sockets
                                         .keys()
@@ -2816,6 +2947,9 @@ async fn run_client(
                                             continue;
                                         };
                                         let Ok(peer) = sock.peer_addr() else { continue };
+                                        if ips.contains(&peer.ip()) {
+                                            continue;
+                                        }
                                         let next = SocketAddr::new(new_ip, peer.port());
                                         if peer.is_ipv4() != next.is_ipv4() {
                                             match kaze::iface::bind_udp_socket(if next.is_ipv4() {
@@ -2852,85 +2986,92 @@ async fn run_client(
                                             switched = false;
                                         }
                                     }
-                                    let fake_pids: Vec<String> =
-                                        fake_remotes.keys().cloned().collect();
-                                    for pid in fake_pids {
-                                        let Some(old_remote) = fake_remotes.get(&pid).copied()
-                                        else {
-                                            continue;
-                                        };
-                                        let next = SocketAddr::new(new_ip, old_remote.port());
-                                        if old_remote == next {
-                                            continue;
+                                    let fake_jobs: Vec<(String, SocketAddr)> = fake_remotes
+                                        .iter()
+                                        .filter(|(_, remote)| {
+                                            remote.ip() != new_ip && !ips.contains(&remote.ip())
+                                        })
+                                        .map(|(pid, remote)| (pid.clone(), *remote))
+                                        .collect();
+                                    if fake_jobs.is_empty() {
+                                        if switched {
+                                            dns_retry = None;
+                                            session.network_changed();
+                                        } else {
+                                            dns_retry = Some(new_ip);
                                         }
-                                        // Keep the active socket, receiver and firewall alive until
-                                        // the candidate (including its peer-specific filter) is ready.
-                                        let stack = faketcp_stack.resolve_for_profile(profile.as_ref());
-                                        let (ft, guard) = match bind_client_fake(next, stack, auto_firewall).await {
-                                            Ok(candidate) => candidate,
-                                            Err(e) => {
-                                                eprintln!("[kaze] DNS fake-TCP rebuild {pid} failed: {e}");
-                                                switched = false;
-                                                continue;
-                                            }
-                                        };
-                                        let prepare = async {
-                                            ft.connect(next).await?;
-                                            ft.wait_established(next).await?;
-                                            if !camouflage.enabled() {
-                                                return Ok::<_, String>((None, Vec::new()));
-                                            }
-                                            let (app, leftover) = tokio::time::timeout(
-                                                Duration::from_secs(10),
-                                                kaze::camouflage::client_handshake(
-                                                    ft.clone(), next, &cfg.psk, &server_name,
-                                                    ca.as_deref(), profile.as_ref(),
-                                                ),
-                                            ).await.map_err(|_| "TLS handshake timeout")??;
-                                            let path = kaze::camouflage::CamouflagePath::new(app);
-                                            let frames = path.open_many(&leftover).await?;
-                                            Ok((Some(path), frames))
-                                        };
-                                        let prepared = tokio::select! {
-                                            _ = shutdown.recv() => {
-                                                let _ = ft.close_conn(next).await;
-                                                return Ok(());
-                                            }
-                                            result = prepare => result,
-                                        };
-                                        let (path, frames) = match prepared {
-                                            Ok(ready) => ready,
-                                            Err(e) => {
-                                                eprintln!("[kaze] DNS fake-TCP reconnect {pid} failed: {e}");
-                                                let _ = ft.close_conn(next).await;
-                                                switched = false;
-                                                continue;
-                                            }
-                                        };
-                                        if let Some(handle) = fake_rx.remove(&pid) {
-                                            handle.abort();
-                                            let _ = handle.await;
-                                        }
-                                        if let Some(old) = fake_paths.insert(pid.clone(), ft.clone()) {
-                                            let _ = old.close_conn(old_remote).await;
-                                        }
-                                        client_guards.insert(pid.clone(), guard);
-                                        fake_remotes.insert(pid.clone(), next);
-                                        if let Some(mss) = ft.peer_mss(next).await {
-                                            session.observe_peer_mss(mss);
-                                        }
-                                        if let Some(path) = &path {
-                                            fake_camo.insert(pid.clone(), path.clone());
-                                        }
-                                        fake_rx.insert(pid.clone(), spawn_fake_recv(
-                                            ft, pid.clone(), udp_in_tx.clone(), path, frames,
-                                        ));
-                                    }
-                                    if switched {
-                                        dns_retry = None;
-                                        session.network_changed();
                                     } else {
-                                        dns_retry = Some(new_ip);
+                                        dns_busy = true;
+                                        let dns_tx = dns_tx.clone();
+                                        let hello = session.cached_handshake_init();
+                                        let psk = cfg.psk.clone();
+                                        let server_name = server_name.clone();
+                                        let ca = ca.clone();
+                                        let profile = profile.clone();
+                                        let stack =
+                                            faketcp_stack.resolve_for_profile(profile.as_ref());
+                                        tokio::spawn(async move {
+                                            let mut all_ok = switched;
+                                            for (pid, old_remote) in fake_jobs {
+                                                let next =
+                                                    SocketAddr::new(new_ip, old_remote.port());
+                                                let (ft, guard) = match bind_client_fake(
+                                                    next,
+                                                    stack,
+                                                    auto_firewall,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(candidate) => candidate,
+                                                    Err(e) => {
+                                                        eprintln!(
+                                                            "[kaze] DNS fake-TCP rebuild {pid} failed: {e}"
+                                                        );
+                                                        all_ok = false;
+                                                        continue;
+                                                    }
+                                                };
+                                                let prepared = prepare_fake_replacement(
+                                                    ft.clone(),
+                                                    next,
+                                                    camouflage,
+                                                    hello.as_deref(),
+                                                    &psk,
+                                                    &server_name,
+                                                    ca.as_deref(),
+                                                    profile.as_ref(),
+                                                )
+                                                .await;
+                                                match prepared {
+                                                    Ok((path, frames)) => {
+                                                        let _ = dns_tx
+                                                            .send(DnsFakeMsg::Ready(DnsFakeReady {
+                                                                pid,
+                                                                old_remote,
+                                                                next,
+                                                                ft,
+                                                                guard,
+                                                                path,
+                                                                frames,
+                                                            }))
+                                                            .await;
+                                                    }
+                                                    Err(e) => {
+                                                        eprintln!(
+                                                            "[kaze] DNS fake-TCP reconnect {pid} failed: {e}"
+                                                        );
+                                                        let _ = ft.close_conn(next).await;
+                                                        all_ok = false;
+                                                    }
+                                                }
+                                            }
+                                            let _ = dns_tx
+                                                .send(DnsFakeMsg::Done {
+                                                    switched: all_ok,
+                                                    new_ip,
+                                                })
+                                                .await;
+                                        });
                                     }
                                 }
                             }
