@@ -1373,3 +1373,384 @@ fn cached_init_can_get_a_direct_response_without_authenticating_a_path() {
     init[76] ^= 1;
     assert!(server.path_refresh_response(&init, 12.0).is_none());
 }
+
+#[test]
+fn last_tx_tracks_session_sends_and_user_activity_skips_keepalive() {
+    let (mut client, mut server) = make_pair();
+    let before = client.last_tx;
+    assert!(client.send_datagram(b"hello-idle", 11.0, None));
+    assert!(client.last_tx >= 11.0);
+    assert!(client.last_tx >= before);
+    assert!(client.last_user_tx >= 11.0);
+    let user_tx = client.last_user_tx;
+    client.send_encrypted(
+        kaze::wire::MsgType::Keepalive,
+        &[],
+        "udp-0",
+        20.0,
+        "keepalive",
+        false,
+    );
+    assert!(client.last_tx >= 20.0);
+    assert_eq!(client.last_user_tx, user_tx);
+    for (pid, pkt) in client.outbox.drain(..) {
+        server.on_packet(&pkt, &pid, 20.01);
+    }
+    assert!(server.last_rx >= 20.01);
+    let user_rx = server.last_user_rx;
+    client.send_encrypted(
+        kaze::wire::MsgType::Trial,
+        &[0; 13],
+        "udp-0",
+        21.0,
+        "probe",
+        false,
+    );
+    assert_eq!(client.last_user_tx, user_tx);
+    for (pid, pkt) in client.outbox.drain(..) {
+        let _ = server.on_packet(&pkt, &pid, 21.01);
+    }
+    assert_eq!(server.last_user_rx, user_rx);
+}
+
+#[test]
+fn idle_rotation_reaches_interval_despite_default_background_probes() {
+    let (mut client, mut server) = make_pair_caps(cap::ALL);
+    let established = client.last_user_tx.max(client.last_user_rx);
+    let mut now = 10.05;
+    while now < established + 30.0 {
+        now += 0.25;
+        client.tick_ms(now);
+        server.tick_ms(now);
+        for (pid, pkt) in client.outbox.drain(..) {
+            server.on_packet(&pkt, &pid, now);
+        }
+        for (pid, pkt) in server.outbox.drain(..) {
+            client.on_packet(&pkt, &pid, now);
+        }
+    }
+    assert!(
+        client.last_tx > established,
+        "background probes or keepalives should still advance last_tx"
+    );
+    assert_eq!(client.last_user_tx, established);
+    assert_eq!(client.last_user_rx, established);
+    assert!(now - client.last_user_rx.max(client.last_user_tx) >= 30.0);
+}
+
+#[test]
+fn directional_rate_cap_clamps_wire_budget_tokens() {
+    let mut budget = kaze::control::WireBudget::new(50_000_000, 10_000_000, 1_000_000, 500_000);
+    budget.set_rate_bps(50_000_000);
+    assert_eq!(budget.rate_bps(), 10_000_000);
+    assert!(budget.try_consume(1000, 1.0));
+    assert!(budget.try_consume(1000, 2.0));
+}
+
+fn make_faketcp_tls_pair(max_bps: u64) -> (KazeSession, KazeSession) {
+    let mut cfg = KazeConfig::new(test_psk()).unwrap();
+    cfg.mtu.faketcp_tls_camouflage = true;
+    cfg.rate.max_wire_bw_bps = max_bps;
+    cfg.rate.target_bw_bps = max_bps;
+    cfg.rate.min_wire_bw_bps = max_bps.min(1_000_000);
+    let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+    let mut server = KazeSession::new(false, cfg, Some(client.session_id), cap::ALL, true, None);
+    client.attach_carrier("fake-0".into(), "faketcp".into());
+    server.attach_carrier("fake-0".into(), "faketcp".into());
+    client.send_hello("fake-0", 10.0);
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.01);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.02);
+    }
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.03);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.04);
+    }
+    assert!(client.handshake_complete);
+    assert!(server.handshake_complete);
+    (client, server)
+}
+
+#[test]
+fn small_packet_faketcp_tls_wire_rate_stays_within_cap() {
+    let cap_bps = 1_000_000u64;
+    let (mut client, _) = make_faketcp_tls_pair(cap_bps);
+    client.set_faketcp_tcp_options_len(
+        kaze::faketcp::established_options_for_stack(kaze::profile::TcpStackProfile::linux(), 1, 2)
+            .len(),
+    );
+    let options =
+        kaze::faketcp::established_options_for_stack(kaze::profile::TcpStackProfile::linux(), 1, 2);
+    assert_eq!(options.len(), 12);
+
+    let mut now = 11.0;
+    while client.send_datagram(&[0x5a; 64], now, None) {
+        client.outbox.clear();
+        now += 0.0001;
+    }
+    client.outbox.clear();
+
+    now = 12.0;
+    while client.send_datagram(&[0x5a; 64], now, None) {
+        client.outbox.clear();
+    }
+    let start = now;
+    let end = start + 2.0;
+    let mut outer_bytes = 0usize;
+    while now < end {
+        if client.send_datagram(&[0x5a; 64], now, None) {
+            for (_, pkt) in client.outbox.drain(..) {
+                let payload = vec![0u8; pkt.len() + kaze::tls13::CAMOUFLAGE_TLS_RESERVE];
+                let encoded = kaze::faketcp::encode(&kaze::faketcp::TcpPacket {
+                    src: "127.0.0.1:40000".parse().unwrap(),
+                    dst: "127.0.0.1:9000".parse().unwrap(),
+                    seq: 1,
+                    ack: 1,
+                    flags: 0x18,
+                    window: 64240,
+                    ttl: 64,
+                    df: true,
+                    ip_id: 1,
+                    options: options.clone(),
+                    payload,
+                    ipv6: false,
+                });
+                outer_bytes += encoded.len();
+            }
+        }
+        now += 0.001;
+    }
+    let elapsed = end - start;
+    let wire_bps = (outer_bytes as f64) * 8.0 / elapsed;
+    assert!(
+        wire_bps <= cap_bps as f64 * 1.02,
+        "small-packet fake-TCP+TLS wire rate {wire_bps:.0} bps exceeded cap {cap_bps}"
+    );
+}
+
+#[test]
+fn automatic_failover_keepalive_does_not_advance_user_activity() {
+    let (mut client, mut server) = make_pair();
+    let user_tx = client.last_user_tx;
+    let user_rx = server.last_user_rx;
+    client.send_path_keepalive("udp-0", 12.0);
+    assert_eq!(client.last_user_tx, user_tx);
+    for (pid, pkt) in client.outbox.drain(..) {
+        assert!(server.on_packet(&pkt, &pid, 12.01));
+    }
+    assert_eq!(server.last_user_rx, user_rx);
+    assert!(server.delivered_datagrams.is_empty());
+
+    assert!(client.send_datagram(b"app-payload", 13.0, None));
+    assert!(client.last_user_tx >= 13.0);
+    for (pid, pkt) in client.outbox.drain(..) {
+        assert!(server.on_packet(&pkt, &pid, 13.01));
+    }
+    assert!(server.last_user_rx >= 13.01);
+}
+
+#[test]
+fn application_failover_payload_advances_both_activity_clocks() {
+    let (mut client, mut server) = make_pair();
+    assert!(client.send_datagram(b"failover", 12.0, None));
+    assert!(client.last_user_tx >= 12.0);
+    for (pid, pkt) in client.outbox.drain(..) {
+        assert!(server.on_packet(&pkt, &pid, 12.01));
+    }
+    assert!(server.last_user_rx >= 12.01);
+    assert_eq!(
+        server.delivered_datagrams.back().map(Vec::as_slice),
+        Some(&b"failover"[..])
+    );
+}
+
+#[test]
+fn reordered_user_datagram_flush_advances_receiver_activity() {
+    let (mut client, mut server) = make_pair();
+    let user_rx = server.last_user_rx;
+    assert!(client.send_datagram(b"first-user", 12.0, None));
+    assert!(client.send_datagram(b"second-user", 12.1, None));
+    let packets: Vec<_> = client.outbox.drain(..).collect();
+    assert_eq!(packets.len(), 2);
+    assert!(server.on_packet(&packets[1].1, &packets[1].0, 12.2));
+    assert!(server.delivered_datagrams.is_empty());
+    assert!(server.on_packet(&packets[0].1, &packets[0].0, 12.3));
+    assert!(server.last_user_rx >= 12.3);
+    assert!(server.last_user_rx > user_rx);
+    assert_eq!(server.delivered_datagrams.len(), 2);
+}
+
+#[test]
+fn path_overhead_follows_destination_carrier_not_active_budget() {
+    let mut cfg = KazeConfig::new(test_psk()).unwrap();
+    cfg.mtu.faketcp_tls_camouflage = true;
+    let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+    let mut server = KazeSession::new(false, cfg, Some(client.session_id), cap::ALL, true, None);
+    client.attach_carrier("udp-0".into(), "udp".into());
+    server.attach_carrier("udp-0".into(), "udp".into());
+    client.send_hello("udp-0", 10.0);
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.01);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.02);
+    }
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.03);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.04);
+    }
+    client.outbox.clear();
+    client.attach_carrier("fake-0".into(), "faketcp".into());
+    client.attach_carrier("quic-0".into(), "quic".into());
+    client.attach_carrier("tls-0".into(), "tcp_tls".into());
+    client.set_faketcp_tcp_options_len(12);
+    let mut session = client;
+
+    let charge = |session: &mut KazeSession, pid: &str| {
+        session.outbox.clear();
+        let before = session.metrics.wire_bytes_sent;
+        session.send_encrypted(
+            kaze::wire::MsgType::Keepalive,
+            &[],
+            pid,
+            20.0,
+            "keepalive",
+            false,
+        );
+        session.metrics.wire_bytes_sent - before
+    };
+
+    let udp = charge(&mut session, "udp-0");
+    session.activate("udp-0");
+    let fake = charge(&mut session, "fake-0");
+    let quic = charge(&mut session, "quic-0");
+    let tls = charge(&mut session, "tls-0");
+    assert!(
+        fake > udp,
+        "fake-TCP path must bill TCP/IP/TLS overhead while UDP is active"
+    );
+    assert!(quic > udp, "QUIC path must bill IP and carrier headers");
+    assert!(tls > udp, "tcp_tls path must bill IP and carrier headers");
+    assert_eq!(fake - udp, (20 + 12 + 37) - 8);
+    assert_eq!(quic - udp, 56 - 8);
+    assert_eq!(tls - udp, 49 - 8);
+}
+
+#[test]
+fn path_overhead_tracks_ipv4_and_ipv6_header_after_destination_update() {
+    let cfg = KazeConfig::new(test_psk()).unwrap();
+    let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+    let mut server = KazeSession::new(false, cfg, Some(client.session_id), cap::ALL, true, None);
+    client.attach_carrier("fake-0".into(), "faketcp".into());
+    server.attach_carrier("fake-0".into(), "faketcp".into());
+    client.send_hello("fake-0", 10.0);
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.01);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.02);
+    }
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.03);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.04);
+    }
+    client.outbox.clear();
+    client.set_faketcp_tcp_options_len(12);
+
+    let charge = |session: &mut KazeSession| {
+        session.outbox.clear();
+        let before = session.metrics.wire_bytes_sent;
+        session.send_encrypted(
+            kaze::wire::MsgType::Keepalive,
+            &[],
+            "fake-0",
+            20.0,
+            "keepalive",
+            false,
+        );
+        session.metrics.wire_bytes_sent - before
+    };
+
+    client.set_path_destination("fake-0", "127.0.0.1:9000".parse().unwrap());
+    let v4 = charge(&mut client);
+    client.set_path_destination("fake-0", "[::1]:9000".parse().unwrap());
+    let v6 = charge(&mut client);
+    assert_eq!(v6, v4 + 20);
+    client.set_path_destination("fake-0", "127.0.0.1:9000".parse().unwrap());
+    assert_eq!(charge(&mut client), v4);
+}
+
+#[test]
+fn pending_plain_replacement_charges_ipv6_after_attach() {
+    let cfg = KazeConfig::new(test_psk()).unwrap();
+    let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+    let mut server = KazeSession::new(false, cfg, Some(client.session_id), cap::ALL, true, None);
+    client.attach_carrier("fake-0".into(), "faketcp".into());
+    server.attach_carrier("fake-0".into(), "faketcp".into());
+    client.send_hello("fake-0", 10.0);
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.01);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.02);
+    }
+    while let Some((pid, pkt)) = client.outbox.pop_front() {
+        server.on_packet(&pkt, &pid, 10.03);
+    }
+    while let Some((pid, pkt)) = server.outbox.pop_front() {
+        client.on_packet(&pkt, &pid, 10.04);
+    }
+    client.outbox.clear();
+    client.set_faketcp_tcp_options_len(12);
+
+    let charge = |session: &mut KazeSession, pid: &str| {
+        session.outbox.clear();
+        let before = session.metrics.wire_bytes_sent;
+        session.send_encrypted(
+            kaze::wire::MsgType::Keepalive,
+            &[],
+            pid,
+            20.0,
+            "keepalive",
+            false,
+        );
+        session.metrics.wire_bytes_sent - before
+    };
+
+    client.set_path_destination("fake-1", "[::1]:9000".parse().unwrap());
+    client.attach_carrier("fake-1".into(), "faketcp".into());
+    let before_update = charge(&mut client, "fake-1");
+    client.set_path_destination("fake-1", "[::1]:9000".parse().unwrap());
+    let after_update = charge(&mut client, "fake-1");
+    assert_eq!(after_update, before_update + 20);
+
+    client.attach_carrier("udp-0".into(), "udp".into());
+    client.set_path_destination("udp-0", "127.0.0.1:9000".parse().unwrap());
+    let udp_v4 = charge(&mut client, "udp-0");
+    client.set_path_destination("udp-0", "[::1]:9000".parse().unwrap());
+    assert_eq!(charge(&mut client, "udp-0"), udp_v4 + 20);
+
+    client.attach_carrier("tls".into(), "tcp_tls".into());
+    client.set_path_destination("tls", "127.0.0.1:443".parse().unwrap());
+    let tls_v4 = charge(&mut client, "tls");
+    client.set_path_destination("tls", "[::1]:443".parse().unwrap());
+    assert_eq!(charge(&mut client, "tls"), tls_v4 + 20);
+}
+
+#[test]
+fn path_init_does_not_advance_user_activity() {
+    let (mut client, _) = make_pair();
+    client.attach_carrier("fake-1".into(), "faketcp".into());
+    let user_tx = client.last_user_tx;
+    client.send_path_init("fake-1", 15.0);
+    assert!(!client.outbox.is_empty());
+    assert_eq!(client.last_user_tx, user_tx);
+}

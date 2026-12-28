@@ -15,7 +15,7 @@ use crate::crypto::{
 };
 use crate::fec::{FecAdaptiveController, FecGroupBuffer, ReedSolomonCodec};
 use crate::metrics::DiagnosticsRegistry;
-use crate::mtu::{MtuBudget, PadOrSplit, SizeBlackholeProber};
+use crate::mtu::{carrier_overhead_bytes, MtuBudget, PadOrSplit, SizeBlackholeProber};
 use crate::wire::{
     cap, BearerHeader, FecHeader, MsgType, SessionHeader, BEARER_HEADER_SIZE, FEC_HEADER_SIZE,
     SESSION_HEADER_SIZE,
@@ -29,6 +29,7 @@ pub struct CarrierInfo {
     pub path_id: String,
     pub carrier_type: String,
     pub writable: bool,
+    pub ip_header_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +122,20 @@ struct BindingState {
     last_sent: f64,
 }
 
+fn counts_as_user_activity(msg_type: MsgType, category: &str) -> bool {
+    if matches!(category, "keepalive" | "probe") {
+        return false;
+    }
+    !matches!(
+        msg_type,
+        MsgType::Keepalive
+            | MsgType::Trial
+            | MsgType::TrialAck
+            | MsgType::SizeProbe
+            | MsgType::SizeProbeAck
+    )
+}
+
 pub struct KazeSession {
     pub(crate) stripes: crate::stripe::Stripes,
     pub is_client: bool,
@@ -149,6 +164,11 @@ pub struct KazeSession {
 
     // Timers
     pub last_rx: f64,
+    pub last_tx: f64,
+    /// Last non-keepalive receive, used by idle 5-tuple rotation.
+    pub last_user_rx: f64,
+    /// Last non-keepalive transmit, used by idle 5-tuple rotation.
+    pub last_user_tx: f64,
     last_ping: f64,
     last_round: f64,
 
@@ -163,6 +183,8 @@ pub struct KazeSession {
     pub resume_ctrl: CarefulResumeController,
     pub memory_store: PathMemoryStore,
     pub mtu_budget: MtuBudget,
+    /// Established fake-TCP option bytes (Linux/macOS timestamps are 12).
+    pub faketcp_tcp_options_len: usize,
     pub prober: SizeBlackholeProber,
     pub peer_mss: Option<u16>,
     consecutive_blackholes: usize,
@@ -322,6 +344,9 @@ impl KazeSession {
             binding: None,
             last_response: -1e9,
             last_rx: 0.0,
+            last_tx: 0.0,
+            last_user_rx: 0.0,
+            last_user_tx: 0.0,
             last_ping: 0.0,
             last_round: 0.0,
             metrics: DiagnosticsRegistry::default(),
@@ -334,6 +359,7 @@ impl KazeSession {
             resume_ctrl,
             memory_store: memory,
             mtu_budget,
+            faketcp_tcp_options_len: 12,
             prober,
             peer_mss: None,
             consecutive_blackholes: 0,
@@ -375,6 +401,7 @@ impl KazeSession {
                 path_id: path_id.clone(),
                 carrier_type: carrier_type.clone(),
                 writable: true,
+                ip_header_bytes: self.cfg.mtu.ip_header_bytes,
             },
         );
         self.path_mgr
@@ -727,23 +754,71 @@ impl KazeSession {
     pub fn send_path_init(&mut self, pid: &str, now: f64) {
         if self.is_client && self.handshake_complete && !self.timed_out {
             if let Some(init) = self.cached_handshake_init() {
-                self.send_plain(init, pid, now);
+                self.send_plain_ex(init, pid, now, false);
             }
         }
     }
 
+    pub fn set_faketcp_tcp_options_len(&mut self, options_len: usize) {
+        self.faketcp_tcp_options_len = options_len;
+    }
+
+    pub fn set_path_destination(&mut self, pid: &str, remote: std::net::SocketAddr) {
+        if let Some(carrier) = self.carriers.get_mut(pid) {
+            carrier.ip_header_bytes = if remote.is_ipv6() { 40 } else { 20 };
+        }
+    }
+
+    fn path_encap_overhead(&self, pid: &str) -> usize {
+        let Some(carrier) = self.carriers.get(pid) else {
+            return 0;
+        };
+        let ip_header = carrier.ip_header_bytes;
+        let carrier_header = carrier_overhead_bytes(&carrier.carrier_type).unwrap_or(0);
+        match carrier.carrier_type.as_str() {
+            "faketcp" => {
+                let tls = if self.cfg.mtu.faketcp_tls_camouflage {
+                    crate::tls13::CAMOUFLAGE_TLS_RESERVE
+                } else {
+                    0
+                };
+                ip_header + carrier_header + self.faketcp_tcp_options_len + tls
+            }
+            "udp" | "quic" | "tcp_tls" => ip_header + carrier_header,
+            _ => ip_header + carrier_header,
+        }
+    }
+
+    /// Send a path-local keepalive used by automatic failover. This is control
+    /// traffic and does not advance the idle-rotation activity clock.
+    pub fn send_path_keepalive(&mut self, pid: &str, now: f64) {
+        self.send_encrypted(MsgType::Keepalive, &[], pid, now, "keepalive", false);
+    }
+
     fn send_plain(&mut self, data: Vec<u8>, pid: &str, now: f64) {
-        if self.wire_budget.try_consume(data.len(), now) {
+        self.send_plain_ex(data, pid, now, true);
+    }
+
+    fn send_plain_ex(&mut self, data: Vec<u8>, pid: &str, now: f64, user: bool) {
+        let billed = data.len() + self.path_encap_overhead(pid);
+        if self.wire_budget.try_consume(billed, now) {
             let n = data.len();
             self.outbox.push_back((pid.to_string(), data));
-            self.metrics.wire_bytes_sent += n as u64;
+            self.metrics.wire_bytes_sent += billed as u64;
             self.path_mgr.record_send(pid, n, &mut self.metrics);
+            self.last_tx = now;
+            if user {
+                self.last_user_tx = now;
+            }
         }
     }
 
     fn establish(&mut self, pid: &str, now: f64) {
         self.handshake_complete = true;
         self.last_rx = now;
+        self.last_tx = now;
+        self.last_user_rx = now;
+        self.last_user_tx = now;
         self.last_ping = now;
         self.activate(pid);
         if (self.negotiated_caps & cap::CAREFUL_RESUME) == 0 {
@@ -774,7 +849,8 @@ impl KazeSession {
         let Some(cinfo) = self.carriers.get(path_id) else {
             return None;
         };
-        if !prepaid && (!cinfo.writable || !self.reserve(plaintext.len() + 40, now)) {
+        let overhead = self.path_encap_overhead(path_id);
+        if !prepaid && (!cinfo.writable || !self.reserve(plaintext.len() + 40 + overhead, now)) {
             return None;
         }
         let epoch = self.epoch;
@@ -790,7 +866,11 @@ impl KazeSession {
         self.outbox.push_back((path_id.to_string(), wire_pkt));
         self.path_mgr
             .record_send(path_id, wire_len, &mut self.metrics);
-        self.metrics.wire_bytes_sent += wire_len as u64;
+        self.metrics.wire_bytes_sent += (wire_len + overhead) as u64;
+        self.last_tx = now;
+        if counts_as_user_activity(msg_type, category) {
+            self.last_user_tx = now;
+        }
         match category {
             "fec" => self.metrics.fec_bytes_sent += wire_len as u64,
             "harq" => self.metrics.harq_bytes_sent += wire_len as u64,
@@ -906,6 +986,16 @@ impl KazeSession {
     // Bearer 1: Datagram Send (No ARQ, RS-FEC + HARQ + MTU Pad/Split)
     // ------------------------------------------------------------------
     pub fn send_datagram(&mut self, payload: &[u8], now: f64, path_id: Option<&str>) -> bool {
+        self.send_datagram_category(payload, now, path_id, "payload")
+    }
+
+    fn send_datagram_category(
+        &mut self,
+        payload: &[u8],
+        now: f64,
+        path_id: Option<&str>,
+        category: &str,
+    ) -> bool {
         if !self.handshake_complete
             || self.timed_out
             || (self.negotiated_caps & cap::DATAGRAM) == 0
@@ -945,7 +1035,8 @@ impl KazeSession {
         if chunks.len() > 255 {
             return false;
         }
-        let reserve_bytes = payload.len() + chunks.len() * (70 + pad_len);
+        let reserve_bytes =
+            payload.len() + chunks.len() * (70 + pad_len + self.path_encap_overhead(&pid));
         if !self.reserve(reserve_bytes, now) {
             return false;
         }
@@ -999,7 +1090,7 @@ impl KazeSession {
             body.extend_from_slice(&fh.pack());
             body.extend_from_slice(&framed);
 
-            self.send_encrypted(MsgType::DataDatagram, &body, &pid, now, "payload", true);
+            self.send_encrypted(MsgType::DataDatagram, &body, &pid, now, category, true);
             *self.tx_payload.entry(pid.clone()).or_insert(0) += chunk.len() as u64;
             *self.tx_wire.entry(pid.clone()).or_insert(0) += (40 + body.len()) as u64;
 
@@ -1132,7 +1223,10 @@ impl KazeSession {
         if st.next_tx_seq + (count as u32) > st.send_base + st.window {
             return false;
         }
-        if !self.reserve(data.len() + 52 * count, now) {
+        if !self.reserve(
+            data.len() + 52 * count + count * self.path_encap_overhead(&pid),
+            now,
+        ) {
             return false;
         }
 
@@ -1311,6 +1405,7 @@ impl KazeSession {
             return Err("data before handshake complete");
         }
         self.last_rx = now;
+        let user_rx = counts_as_user_activity(h.msg_type, "");
         if h.epoch == self.epoch {
             self.binding = None;
         }
@@ -1405,6 +1500,9 @@ impl KazeSession {
                 }
             }
             _ => {}
+        }
+        if user_rx {
+            self.last_user_rx = now;
         }
         Ok(())
     }

@@ -54,8 +54,9 @@ impl WireBudget {
         };
         let dt = (now - prev).max(0.0);
         self.last_refill_t = Some(now);
+        let refill_bps = self.rate_bps.min(self.max_wire_bw_bps);
         self.tokens_bytes =
-            (self.tokens_bytes + (self.rate_bps as f64 / 8.0) * dt).min(self.burst_bytes as f64);
+            (self.tokens_bytes + (refill_bps as f64 / 8.0) * dt).min(self.burst_bytes as f64);
     }
 
     pub fn try_consume(&mut self, nbytes: usize, now: f64) -> bool {
