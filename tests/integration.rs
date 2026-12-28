@@ -1268,9 +1268,41 @@ fn faketcp_tls_camouflage_mtu_reserves_record_overhead() {
 }
 
 #[test]
+fn ipv6_fake_tls_emits_both_size_probes() {
+    use kaze::wire::{MsgType, SessionHeader};
+    let (mut client, _) = make_pair();
+    client.cfg.mtu.ip_header_bytes = 40;
+    client.cfg.mtu.faketcp_tls_camouflage = true;
+    client.attach_carrier("fake-0".into(), "faketcp".into());
+    client.activate("fake-0");
+    client.tick_ms(11.0);
+    let mtu = &client.mtu_budget;
+    let outer = mtu.ip_header + mtu.carrier_header + mtu.tls_reserve;
+    let probes: Vec<_> = client
+        .outbox
+        .iter()
+        .filter(|(_, pkt)| SessionHeader::unpack(pkt).unwrap().msg_type == MsgType::SizeProbe)
+        .map(|(pid, pkt)| {
+            assert_eq!(pid, "fake-0");
+            outer + pkt.len()
+        })
+        .collect();
+    assert_eq!(probes.len(), 2);
+    assert!(probes[0] <= mtu.outer_pmtu);
+    assert!(probes[0] > probes[1]);
+    assert!(probes[1] > outer + mtu.session_header + mtu.aead_tag);
+}
+
+#[test]
 fn lost_stream_chunk_after_mtu_shrink_retries_intact() {
+    for size in [512, make_pair().0.mtu_budget.max_inner_payload_bytes()] {
+        check_mtu_retry(size);
+    }
+}
+
+fn check_mtu_retry(size: usize) {
     let (mut client, mut server) = make_pair();
-    let payload = vec![42; client.mtu_budget.max_inner_payload_bytes()];
+    let payload = vec![42; size];
     assert!(client.send_stream(1, &payload, 11.0));
     client.outbox.clear();
     assert!(client.mtu_budget.clamp_for_blackhole(None));

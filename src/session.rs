@@ -723,6 +723,15 @@ impl KazeSession {
         }
     }
 
+    /// Send the authenticated init before attaching an additional plain fake-TCP path.
+    pub fn send_path_init(&mut self, pid: &str, now: f64) {
+        if self.is_client && self.handshake_complete && !self.timed_out {
+            if let Some(init) = self.cached_handshake_init() {
+                self.send_plain(init, pid, now);
+            }
+        }
+    }
+
     fn send_plain(&mut self, data: Vec<u8>, pid: &str, now: f64) {
         if self.wire_budget.try_consume(data.len(), now) {
             let n = data.len();
@@ -2101,8 +2110,10 @@ impl KazeSession {
                     pad_len: 0,
                 };
                 let payload = self.streams[&sid].in_flight[&seq].payload.clone();
-                // New chunks use the reduced budget. Retry a previously admitted
-                // sequence intact, charging its full wire size and normal retry limit.
+                // A stream sequence acknowledges a whole chunk. After an MTU
+                // reduction, size new chunks to fit but retry admitted ones intact.
+                // Transient clamps can recover. A persistent limit exhausts the
+                // usual backoff and retry budget and fails only this stream.
                 let oversized = payload.len() > self.mtu_budget.max_inner_payload_bytes();
                 let mut body = Vec::with_capacity(BEARER_HEADER_SIZE + payload.len());
                 body.extend_from_slice(&bh.pack());
@@ -2210,11 +2221,13 @@ impl KazeSession {
             + self.mtu_budget.carrier_header
             + self.mtu_budget.tls_reserve
             + 40;
-        if size <= overhead || 128 <= overhead {
+        // IPv6 with fake-TCP TLS can exceed the usual 128-byte control size.
+        let control_size = 128.max(overhead + 1);
+        if size <= control_size {
             return;
         }
         let mut t_buf = vec![0u8; size - overhead];
-        let mut c_buf = vec![0u8; 128 - overhead];
+        let mut c_buf = vec![0u8; control_size - overhead];
         rand::rngs::OsRng.fill_bytes(&mut t_buf);
         rand::rngs::OsRng.fill_bytes(&mut c_buf);
 

@@ -216,6 +216,27 @@ async fn prepare_fake_replacement(
     Ok((Some(path), frames))
 }
 
+// Only schedule encrypted traffic after this connection has passed the
+// server's plain fake-TCP classifier. A secondary must match the session
+// already established on the first responding port.
+fn admit_plain_fake_path(session: &mut KazeSession, pid: &str, packet: &[u8], now: f64) -> bool {
+    if session.handshake_complete {
+        if !session
+            .cached_handshake_response()
+            .is_some_and(|expected| kaze::crypto::constant_time_eq(packet, expected))
+        {
+            return false;
+        }
+    } else if session.response.is_some() || session.handle_handshake_resp(packet).is_err() {
+        return false;
+    }
+    session.attach_carrier(pid.to_string(), "faketcp".into());
+    if !session.handshake_complete {
+        session.send_hello(pid, now);
+    }
+    true
+}
+
 fn spawn_fake_recv(
     ft: Arc<kaze::faketcp::FakeTcp>,
     pid: String,
@@ -2340,8 +2361,8 @@ async fn run_client(
                     let path = kaze::camouflage::CamouflagePath::new(app);
                     initial = path.open_many(&leftover).await?;
                     fake_camo.insert(pid.clone(), path);
+                    session.attach_carrier(pid.clone(), "faketcp".into());
                 }
-                session.attach_carrier(pid.clone(), "faketcp".into());
                 let handle = spawn_fake_recv(
                     ft.clone(),
                     pid.clone(),
@@ -2479,7 +2500,12 @@ async fn run_client(
                 Some((pid, pkt)) = udp_in_rx.recv() => {
                     let now = mono_secs(origin);
                     let Some(pkt) = decode_client_path_packet(&pid, pkt, &mut sidecar_rx, client_text_obfs.as_ref()) else { continue; };
-                    if session.on_packet(&pkt,&pid,now) {
+                    let accepted = if fake_paths.contains_key(&pid) && !session.carriers.contains_key(&pid) {
+                        admit_plain_fake_path(&mut session, &pid, &pkt, now)
+                    } else {
+                        session.on_packet(&pkt, &pid, now)
+                    };
+                    if accepted {
                         observe_client_fake_mss(&mut session, &fake_paths, &fake_remotes, &pid).await;
                         if !session.handshake_complete { init_pid = pid.clone(); }
                     }
@@ -2506,6 +2532,14 @@ async fn run_client(
             "[kaze] client handshake complete (sid={:#x}, epoch={}, caps={:#x})",
             session.session_id, session.epoch, session.negotiated_caps
         );
+
+        let mut pending_plain: std::collections::VecDeque<_> = fake_paths.keys()
+            .filter(|pid| !session.carriers.contains_key(*pid))
+            .cloned().collect();
+        // Stagger admissions beyond the server's 100 ms response rate limit.
+        let mut admission_tick = tokio::time::interval(Duration::from_millis(250));
+        admission_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let admission_start = Instant::now();
 
         let metrics_text = Arc::new(Mutex::new(String::new()));
         if let Some(mbind) = metrics_bind {
@@ -2727,9 +2761,27 @@ async fn run_client(
             }
 
             tokio::select! {
+                _ = admission_tick.tick(), if !pending_plain.is_empty() => {
+                    if let Some(pid) = pending_plain.pop_front() {
+                        let now = mono_secs(origin);
+                        session.send_path_init(&pid, now);
+                        pending_plain.push_back(pid);
+                        flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now, &fake_camo).await;
+                        if admission_start.elapsed() >= Duration::from_secs(10) {
+                            admission_tick.reset_after(Duration::from_secs(2));
+                        }
+                    }
+                }
                 Some((pid, pkt)) = udp_in_rx.recv() => {
                     let now = mono_secs(origin);
                     let Some(pkt) = decode_client_path_packet(&pid, pkt, &mut sidecar_rx, client_text_obfs.as_ref()) else { continue; };
+                    if pending_plain.contains(&pid) {
+                        if admit_plain_fake_path(&mut session, &pid, &pkt, now) {
+                            pending_plain.retain(|id| id != &pid);
+                            observe_client_fake_mss(&mut session, &fake_paths, &fake_remotes, &pid).await;
+                        }
+                        continue;
+                    }
                     if session.on_packet(&pkt,&pid,now) {
                         observe_client_fake_mss(&mut session, &fake_paths, &fake_remotes, &pid).await;
                     }
@@ -2900,6 +2952,11 @@ async fn run_client(
                             }
                             client_guards.insert(ready.pid.clone(), ready.guard);
                             fake_remotes.insert(ready.pid.clone(), ready.next);
+                            if pending_plain.contains(&ready.pid) {
+                                // DNS preparation already validated the cached response.
+                                pending_plain.retain(|id| id != &ready.pid);
+                                session.attach_carrier(ready.pid.clone(), "faketcp".into());
+                            }
                             if let Some(mss) = ready.ft.peer_mss(ready.next).await {
                                 session.observe_peer_mss(mss);
                             }
@@ -3760,6 +3817,41 @@ mod cli_tests {
                 .unwrap();
             assert_eq!(received, ("udp-0".to_string(), reply.to_vec()));
             reader.abort();
+        }
+    }
+
+    #[test]
+    fn plain_fake_paths_require_the_current_handshake_before_scheduling() {
+        let mut cfg = KazeConfig::new(vec![7; 32]).unwrap();
+        cfg.carrier.allow_faketcp = true;
+        let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+        let mut server = KazeSession::new(false, cfg, None, cap::ALL, true, None);
+        server.attach_carrier("fake-0".into(), "faketcp".into());
+        client.send_hello("fake-0", 1.0);
+        let (_, init) = client.outbox.pop_front().unwrap();
+        assert!(server.on_packet(&init, "fake-0", 1.01));
+        let (_, response) = server.outbox.pop_front().unwrap();
+        assert!(admit_plain_fake_path(
+            &mut client,
+            "fake-0",
+            &response,
+            1.02
+        ));
+        let (_, finish) = client.outbox.pop_front().unwrap();
+        assert!(server.on_packet(&finish, "fake-0", 1.03));
+        let (_, ready) = server.outbox.pop_front().unwrap();
+        assert!(client.on_packet(&ready, "fake-0", 1.04));
+        for (pid, now) in [("fake-1", 1.3), ("fake-2", 1.6)] {
+            client.send_path_init(pid, now);
+            let (path, hello) = client.outbox.pop_front().unwrap();
+            assert_eq!(path, pid);
+            assert_eq!(hello, init);
+            assert!(!admit_plain_fake_path(&mut client, pid, &hello, now));
+            assert!(!client.carriers.contains_key(pid));
+            let reply = server.path_refresh_response(&hello, now).unwrap();
+            assert!(admit_plain_fake_path(&mut client, pid, reply, now));
+            assert!(client.path_mgr.paths[pid].active);
+            assert!(!server.carriers.contains_key(pid));
         }
     }
 

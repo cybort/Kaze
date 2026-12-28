@@ -755,7 +755,11 @@ impl FakeTcp {
             tokio::spawn(async move {
                 let mut buf = [0u8; 65535];
                 loop {
-                    match sock2.recv_from(&mut buf).await {
+                    let received = tokio::select! {
+                        _ = tx.closed() => break,
+                        result = sock2.recv_from(&mut buf) => result,
+                    };
+                    match received {
                         Ok((n, peer)) => {
                             if tx.send((peer, buf[..n].to_vec())).await.is_err() {
                                 break;
@@ -1970,6 +1974,27 @@ pub async fn bind_range(bind: &str, remotes: Vec<SocketAddr>) -> Result<Vec<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dropping_silent_userspace_path_releases_socket() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let path = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let Wire::Udp(socket) = &path.wire else {
+            panic!("expected userspace path")
+        };
+        let socket = Arc::downgrade(socket);
+        tokio::task::yield_now().await;
+        drop(path);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while socket.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("idle receive task retained its socket");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
