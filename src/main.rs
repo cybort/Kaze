@@ -1700,6 +1700,10 @@ async fn run_client(
                 );
             }
             for (i, remote, ft) in bound_fakes {
+                // Shutdown can win even after the handshake has updated the connection.
+                let pid = format!("fake-{i}");
+                fake_paths.insert(pid.clone(), ft.clone());
+                fake_remotes.insert(pid.clone(), remote);
                 tokio::select! {
                     _ = shutdown.recv() => return Ok(()),
                     result = ft.connect(remote) => result?,
@@ -1711,20 +1715,15 @@ async fn run_client(
                 if let Some(mss) = session_mss_for_peer(ft.peer_mss(remote).await) {
                     session.observe_peer_mss(mss);
                 }
-                let pid = format!("fake-{i}");
                 session.attach_carrier(pid.clone(), "faketcp".into());
                 let tx = udp_in_tx.clone();
-                let ft2 = ft.clone();
-                let pid2 = pid.clone();
                 tokio::spawn(async move {
-                    while let Ok((_, pkt)) = ft2.recv_frame().await {
-                        if tx.send((pid2.clone(), pkt)).await.is_err() {
+                    while let Ok((_, pkt)) = ft.recv_frame().await {
+                        if tx.send((pid.clone(), pkt)).await.is_err() {
                             break;
                         }
                     }
                 });
-                fake_paths.insert(pid.clone(), ft);
-                fake_remotes.insert(pid, remote);
             }
             eprintln!(
                 "[kaze] client fake-TCP connected to {server} (stack={})",
@@ -2839,17 +2838,10 @@ mod cli_tests {
     #[tokio::test]
     async fn sigint_is_registered_before_shutdown_is_polled() {
         let mut shutdown = ShutdownWait::register().expect("register shutdown signals");
-        let waiter = tokio::spawn(async move {
-            shutdown.recv().await;
-        });
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        unsafe {
-            libc::raise(libc::SIGINT);
-        }
-        tokio::time::timeout(Duration::from_secs(2), waiter)
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+        tokio::time::timeout(Duration::from_secs(2), shutdown.recv())
             .await
-            .expect("SIGINT shutdown timed out")
-            .expect("shutdown task panicked");
+            .expect("SIGINT shutdown timed out");
     }
 
     #[test]

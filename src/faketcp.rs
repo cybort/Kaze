@@ -400,22 +400,23 @@ fn recv_linux_ipv6_tcp(fd: i32, buf: &mut [u8], local: SocketAddr) -> std::io::R
         iov_base: buf.as_mut_ptr() as *mut _,
         iov_len: buf.len(),
     };
-    let mut control = [0u8; 256];
+    // CMSG_FIRSTHDR requires storage aligned for libc::cmsghdr.
+    let mut control = [0u64; 32];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_name = &mut addr as *mut _ as *mut _;
     msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in6>() as _;
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr() as *mut _;
-    msg.msg_controllen = control.len() as _;
+    msg.msg_controllen = std::mem::size_of_val(&control) as _;
     let n = unsafe { libc::recvmsg(fd, &mut msg, 0) };
     if n < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    if n == 0 || buf.len() < 20 {
+    if n < 20 || msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "short ipv6 tcp segment",
+            std::io::ErrorKind::InvalidData,
+            "short or truncated ipv6 tcp segment",
         ));
     }
     let src = std::net::Ipv6Addr::from(addr.sin6_addr.s6_addr);
@@ -658,6 +659,7 @@ pub struct FakeTcp {
     is_raw: bool,
     _port_guard: Option<socket2::Socket>,
     conns: Mutex<HashMap<SocketAddr, Conn>>,
+    close_lock: Mutex<()>,
     min_peer_mss: AtomicU16,
     wire: Wire,
     inbox: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
@@ -774,6 +776,7 @@ impl FakeTcp {
             is_raw,
             _port_guard: port_guard,
             conns: Mutex::new(HashMap::new()),
+            close_lock: Mutex::new(()),
             min_peer_mss: AtomicU16::new(0),
             wire,
             inbox: Mutex::new(rx),
@@ -923,6 +926,8 @@ impl FakeTcp {
 
     /// Initiate a graceful FIN|ACK teardown with `remote`.
     pub async fn close_conn(&self, remote: SocketAddr) -> Result<(), String> {
+        // Serialize FIN retries across the send without blocking the receive loop.
+        let _closing = self.close_lock.lock().await;
         let (pkt, fin_seq) = {
             let mut conns = self.conns.lock().await;
             let Some(conn) = conns.get_mut(&remote) else {
@@ -973,8 +978,7 @@ impl FakeTcp {
             Err(err) => {
                 let mut conns = self.conns.lock().await;
                 if let Some(conn) = conns.get_mut(&remote) {
-                    conn.pending_fin_seq = Some(fin_seq);
-                    if conn.state == State::FinWait1 {
+                    if conn.state == State::FinWait1 && conn.pending_fin_seq == Some(fin_seq) {
                         conn.state = State::Established;
                         conn.closing_since = None;
                     }
@@ -1266,22 +1270,15 @@ impl FakeTcp {
                     let _ = self.send_raw(&encode(&r), pkt.src).await;
                 }
                 if let Some((peer, fin_pkt, fin_seq)) = pending_passive_fin {
-                    match self.send_raw(&encode(&fin_pkt), peer).await {
-                        Ok(()) => {
-                            let mut conns = self.conns.lock().await;
-                            if let Some(conn) = conns.get_mut(&peer) {
-                                if conn.pending_fin_seq == Some(fin_seq) {
-                                    if conn.snd_nxt == fin_seq {
-                                        conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
-                                    }
-                                    conn.pending_fin_seq = None;
+                    // A failed send leaves the original reservation available for retry.
+                    if self.send_raw(&encode(&fin_pkt), peer).await.is_ok() {
+                        let mut conns = self.conns.lock().await;
+                        if let Some(conn) = conns.get_mut(&peer) {
+                            if conn.pending_fin_seq == Some(fin_seq) {
+                                if conn.snd_nxt == fin_seq {
+                                    conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
                                 }
-                            }
-                        }
-                        Err(_) => {
-                            let mut conns = self.conns.lock().await;
-                            if let Some(conn) = conns.get_mut(&peer) {
-                                conn.pending_fin_seq = Some(fin_seq);
+                                conn.pending_fin_seq = None;
                             }
                         }
                     }
@@ -1546,6 +1543,7 @@ impl RawIo {
                     let raw = if ipv6 {
                         match recv_linux_ipv6_tcp(fd, &mut buf, local) {
                             Ok(packet) => packet,
+                            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
                             Err(err)
                                 if err.kind() == std::io::ErrorKind::Interrupted
                                     || err.kind() == std::io::ErrorKind::WouldBlock =>
@@ -1894,6 +1892,23 @@ pub async fn bind_range(bind: &str, remotes: Vec<SocketAddr>) -> Result<Vec<Arc<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv6_recv_skips_short_datagrams_and_keeps_receiving() {
+        use std::os::fd::AsRawFd;
+        let socket = std::net::UdpSocket::bind("[::1]:0").unwrap();
+        let local = socket.local_addr().unwrap();
+        let mut buf = [0u8; 64];
+        for len in [0, 19, 65] {
+            socket.send_to(&[0; 65][..len], local).unwrap();
+            let err = recv_linux_ipv6_tcp(socket.as_raw_fd(), &mut buf, local).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        }
+        socket.send_to(&[1; 20], local).unwrap();
+        let packet = recv_linux_ipv6_tcp(socket.as_raw_fd(), &mut buf, local).unwrap();
+        assert_eq!(&packet[40..], &[1; 20]);
+    }
 
     #[test]
     fn linux_syn_layout_matches_stack() {
