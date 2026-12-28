@@ -2064,7 +2064,13 @@ impl KazeSession {
                 };
                 let payload = self.streams[&sid].in_flight[&seq].payload.clone();
                 if payload.len() > self.mtu_budget.max_inner_payload_bytes() {
-                    continue;
+                    // One stream sequence identifies a whole chunk. Splitting a retry
+                    // would change the meaning of already acknowledged sequences.
+                    let st = self.streams.get_mut(&sid).unwrap();
+                    st.failed = true;
+                    st.in_flight.clear();
+                    self.metrics.record_loop_trigger("stream", "mtu_shrink");
+                    break;
                 }
                 let mut body = Vec::with_capacity(BEARER_HEADER_SIZE + payload.len());
                 body.extend_from_slice(&bh.pack());

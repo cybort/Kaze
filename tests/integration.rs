@@ -1266,3 +1266,16 @@ fn faketcp_tls_camouflage_mtu_reserves_record_overhead() {
         kaze::tls13::CAMOUFLAGE_TLS_RESERVE
     );
 }
+
+#[test]
+fn lost_stream_chunk_after_mtu_shrink_does_not_block_forever() {
+    let (mut client, _server) = make_pair();
+    let size = client.mtu_budget.max_inner_payload_bytes();
+    assert!(client.send_stream(1, &vec![42; size], 11.0));
+    client.outbox.clear();
+    assert!(client.mtu_budget.clamp_for_blackhole(None));
+    client.tick_ms(13.5);
+    assert!(client.streams[&1].failed);
+    assert!(client.streams[&1].in_flight.is_empty());
+    assert!(client.send_stream(2, b"still usable", 13.6));
+}

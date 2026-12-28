@@ -184,7 +184,7 @@ async fn read_record_half(tcp: &mut tokio::net::tcp::OwnedReadHalf) -> io::Resul
     let mut hdr = [0u8; 5];
     tcp.read_exact(&mut hdr).await?;
     let n = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-    if n > 18432 {
+    if n > MAX_RECORD_BODY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "record too large",
@@ -274,7 +274,7 @@ async fn read_record<S: AsyncReadExt + Unpin>(tcp: &mut S) -> io::Result<(u8, Ve
     let mut hdr = [0u8; 5];
     tcp.read_exact(&mut hdr).await?;
     let n = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
-    if n > 18432 {
+    if n > MAX_RECORD_BODY {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "record too large",
@@ -291,6 +291,8 @@ async fn read_record<S: AsyncReadExt + Unpin>(tcp: &mut S) -> io::Result<(u8, Ve
 /// plus the new sequence field.
 pub const CAMOUFLAGE_TLS_RESERVE: usize = 37;
 const CAMOUFLAGE_SEQ_LEN: usize = 8;
+pub(crate) const MAX_RECORD_BODY: usize = 18_432;
+const MAX_DATAGRAM_PAYLOAD: usize = MAX_RECORD_BODY - CAMOUFLAGE_SEQ_LEN - 2 - 1 - 16;
 
 /// Post-handshake TLS 1.3 application-data codec used by fake-TCP camouflage.
 ///
@@ -331,6 +333,12 @@ impl TlsAppSession {
 
     /// Seal one Kaze frame as a self-contained Fake-TCP datagram record.
     pub fn seal_datagram(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
+        if payload.len() > MAX_DATAGRAM_PAYLOAD {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS datagram too large",
+            ));
+        }
         let seq = self.write_seq;
         self.write_seq = self.write_seq.saturating_add(1);
         let mut plain = Vec::with_capacity(2 + payload.len() + 1);
@@ -362,7 +370,7 @@ impl TlsAppSession {
             return Ok(None);
         }
         let n = u16::from_be_bytes([wire[3], wire[4]]) as usize;
-        if n > 18432 || wire.len() < 5 + n {
+        if n > MAX_RECORD_BODY || wire.len() < 5 + n {
             return Ok(None);
         }
         let body = &wire[5..5 + n];
@@ -427,7 +435,7 @@ impl TlsAppSession {
                 return Ok(None);
             }
             let n = u16::from_be_bytes([self.pending[3], self.pending[4]]) as usize;
-            if n > 18432 {
+            if n > MAX_RECORD_BODY {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "record too large",

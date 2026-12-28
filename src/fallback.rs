@@ -57,19 +57,14 @@ pub fn spawn_faketcp(
     first: Vec<u8>,
     dest: String,
     inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(_permit) = slots().try_acquire_owned() else {
             let _ = ft.close_conn(peer).await;
             return;
         };
-        if splice_faketcp(ft.clone(), peer, first, dest, inbound)
-            .await
-            .is_err()
-        {
-            let _ = ft.close_conn(peer).await;
-        }
-    });
+        let _ = splice_faketcp(ft, peer, first, dest, inbound).await;
+    })
 }
 
 pub async fn splice_faketcp(

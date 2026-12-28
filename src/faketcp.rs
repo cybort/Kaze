@@ -1123,7 +1123,10 @@ impl FakeTcp {
                     conn.peer_mss = learned_mss;
                     let ip_id = conn.next_ip_id(true, self.stack);
                     let window = conn.current_window;
-                    conns.insert(pkt.src, conn);
+                    if conns.insert(pkt.src, conn).is_some() {
+                        // A new SYN can replace a peer before its final ACK arrives.
+                        self.note_closed(pkt.src);
+                    }
                     TcpPacket {
                         src: reply_src,
                         dst: pkt.src,
@@ -1296,13 +1299,12 @@ impl FakeTcp {
                         }
                     }
                 }
-                if let Some(peer) = closed_peer {
-                    self.note_closed(peer);
-                }
                 for r in replies {
                     let _ = self.send_raw(&encode(&r), pkt.src).await;
                 }
                 if let Some((peer, fin_pkt, fin_seq)) = pending_passive_fin {
+                    // Retire the application route even if the final ACK never arrives.
+                    closed_peer = Some(peer);
                     // A failed send leaves the original reservation available for retry.
                     if self.send_raw(&encode(&fin_pkt), peer).await.is_ok() {
                         let mut conns = self.conns.lock().await;
@@ -1315,6 +1317,9 @@ impl FakeTcp {
                             }
                         }
                     }
+                }
+                if let Some(peer) = closed_peer {
+                    self.note_closed(peer);
                 }
                 if let Some(item) = delivered {
                     return Ok(item);

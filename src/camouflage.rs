@@ -160,18 +160,32 @@ pub fn looks_like_http_probe(payload: &[u8]) -> bool {
     PREFIXES.iter().any(|p| payload.starts_with(p))
 }
 
+/// Only retain partial input while it can still form a bounded handshake record.
+pub fn incomplete_client_hello(payload: &[u8]) -> bool {
+    if payload.first() != Some(&0x16) || payload.get(1).is_some_and(|v| *v != 3) {
+        return false;
+    }
+    if payload.len() < 5 {
+        return true;
+    }
+    let n = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+    (4..=tls13::MAX_RECORD_BODY).contains(&n)
+        && payload.len() < 5 + n
+        && payload.get(5).is_none_or(|kind| *kind == 1)
+}
+
 pub fn parse_tls_client_hello(payload: &[u8]) -> Option<(Vec<u8>, ClientHello)> {
-    if payload.len() < 5 || payload[0] != 0x16 {
+    if !looks_like_tls_record(payload) || payload[0] != 0x16 {
         return None;
     }
     let n = u16::from_be_bytes([payload[3], payload[4]]) as usize;
-    if payload.len() < 5 + n {
+    if n > tls13::MAX_RECORD_BODY || payload.len() < 5 + n {
         return None;
     }
-    let record = payload[..5 + n].to_vec();
-    chrome::parse_client_hello(&record)
+    let record = &payload[..5 + n];
+    chrome::parse_client_hello(record)
         .ok()
-        .map(|h| (record, h))
+        .map(|h| (record.to_vec(), h))
 }
 
 pub async fn client_handshake(
@@ -244,7 +258,14 @@ async fn send_segmented(ft: &FakeTcp, remote: SocketAddr, data: &[u8]) -> Result
 /// Accumulate Fake-TCP payloads until a complete TLS ClientHello record is present.
 pub fn take_client_hello(buf: &mut Vec<u8>, payload: &[u8]) -> Option<(Vec<u8>, ClientHello)> {
     buf.extend_from_slice(payload);
-    parse_tls_client_hello(buf).map(|(record, hello)| {
+    if incomplete_client_hello(buf) {
+        return None;
+    }
+    let parsed = parse_tls_client_hello(buf);
+    if parsed.is_none() {
+        buf.clear();
+    }
+    parsed.map(|(record, hello)| {
         buf.drain(..record.len());
         (record, hello)
     })
@@ -507,6 +528,14 @@ mod tests {
         let mut client_app = client_app;
         let kaze = b"KZ-not-on-wire-frame-body";
         let first = client_app.seal_datagram(kaze).unwrap();
+        assert!(first.len() - kaze.len() <= tls13::CAMOUFLAGE_TLS_RESERVE);
+        assert_eq!(
+            client_app
+                .seal_datagram(&vec![0; 18_406])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
         let second = client_app.seal_datagram(b"KZ-second").unwrap();
         assert!(wire_hides_kaze_magic(&first), "wire={first:?}");
         assert_eq!(&first[..3], &[0x17, 0x03, 0x03]);
@@ -522,6 +551,9 @@ mod tests {
             Some(kaze.as_slice())
         );
 
+        let largest = vec![0; 18_405];
+        let wire = client_app.seal_datagram(&largest).unwrap();
+        assert_eq!(server_app.open_datagram(&wire).unwrap(), Some(largest));
         let reply = b"KZ-reply";
         let wire = server_app.seal_datagram(reply).unwrap();
         assert!(wire_hides_kaze_magic(&wire));
@@ -539,6 +571,15 @@ mod tests {
         assert!(take_client_hello(&mut buf, &record[..3]).is_none());
         // Incomplete parse is expected until the handshake bytes form a ClientHello.
         assert!(buf.len() >= 3);
-        let _ = record;
+        assert!(take_client_hello(&mut buf, &record[3..]).is_none());
+        assert!(buf.is_empty());
+        for invalid in [
+            [0x17, 3, 3, 0, 0],
+            [0x16, 3, 3, 255, 255],
+            [0x16, 3, 3, 0, 0],
+        ] {
+            assert!(take_client_hello(&mut buf, &invalid).is_none());
+            assert!(buf.is_empty());
+        }
     }
 }
