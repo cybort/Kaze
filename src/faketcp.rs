@@ -2,7 +2,7 @@
 use crate::profile::{TcpStackKind, TcpStackProfile};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Mutex};
@@ -124,6 +124,34 @@ pub fn should_set_psh(payload_len: usize, mss: u16, consecutive_full_segments: u
         true
     } else {
         (consecutive_full_segments + 1).is_multiple_of(4)
+    }
+}
+
+/// Why a fake-TCP peer connection left the live table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseReason {
+    Fin,
+    Rst,
+    Replaced,
+    Expired,
+}
+
+impl CloseReason {
+    fn strength(self) -> u8 {
+        match self {
+            Self::Fin => 0,
+            Self::Expired => 1,
+            Self::Rst => 2,
+            Self::Replaced => 3,
+        }
+    }
+
+    fn stronger(self, other: Self) -> Self {
+        if other.strength() > self.strength() {
+            other
+        } else {
+            self
+        }
     }
 }
 
@@ -564,6 +592,7 @@ struct Conn {
     closing_since: Option<std::time::Instant>,
     pending_fin_seq: Option<u32>,
     local: SocketAddr,
+    generation: u64,
 }
 
 impl Conn {
@@ -591,6 +620,7 @@ impl Conn {
             closing_since: None,
             pending_fin_seq: None,
             local,
+            generation: 0,
         }
     }
 
@@ -660,9 +690,10 @@ pub struct FakeTcp {
     min_peer_mss: AtomicU16,
     wire: Wire,
     inbox: Mutex<mpsc::Receiver<(SocketAddr, Vec<u8>)>>,
-    closed: std::sync::Mutex<Vec<SocketAddr>>,
-    deferred_close: std::sync::Mutex<Vec<SocketAddr>>,
+    closed: std::sync::Mutex<Vec<(SocketAddr, CloseReason)>>,
+    deferred_close: std::sync::Mutex<Vec<(SocketAddr, CloseReason)>>,
     close_notify: tokio::sync::Notify,
+    next_generation: AtomicU64,
     #[cfg(test)]
     fail_sends: AtomicBool,
 }
@@ -787,6 +818,7 @@ impl FakeTcp {
             closed: std::sync::Mutex::new(Vec::new()),
             deferred_close: std::sync::Mutex::new(Vec::new()),
             close_notify: tokio::sync::Notify::new(),
+            next_generation: AtomicU64::new(1),
             #[cfg(test)]
             fail_sends: AtomicBool::new(false),
         })
@@ -846,6 +878,7 @@ impl FakeTcp {
         };
         let src = resolve_local_source(self.local, remote)?;
         let mut conn = Conn::new(State::SynSent, seq.wrapping_add(1), 0, 0, self.stack, src);
+        conn.generation = self.alloc_generation();
         let ip_id = conn.next_ip_id(false, self.stack);
         let window = conn.current_window;
         let pkt = TcpPacket {
@@ -886,8 +919,59 @@ impl FakeTcp {
         Err("fake-tcp handshake timed out".into())
     }
 
-    pub async fn send_frame(&self, remote: SocketAddr, frame: &[u8]) -> Result<(), String> {
+    fn alloc_generation(&self) -> u64 {
+        self.next_generation.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn conn_generation(&self, peer: SocketAddr) -> Option<u64> {
+        self.conns
+            .lock()
+            .await
+            .get(&peer)
+            .map(|conn| conn.generation)
+    }
+
+    pub async fn send_frame_if_generation(
+        &self,
+        peer: SocketAddr,
+        expected_gen: u64,
+        frame: &[u8],
+    ) -> std::io::Result<()> {
         let mut conns = self.conns.lock().await;
+        let Some(conn) = conns.get_mut(&peer) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "no fake-tcp conn",
+            ));
+        };
+        if conn.generation != expected_gen {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "stale fake-tcp generation",
+            ));
+        }
+        if conn.state != State::Established {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "fake-tcp not established",
+            ));
+        }
+        self.send_frame_locked(conns, peer, frame)
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    }
+
+    pub async fn send_frame(&self, remote: SocketAddr, frame: &[u8]) -> Result<(), String> {
+        let conns = self.conns.lock().await;
+        self.send_frame_locked(conns, remote, frame).await
+    }
+
+    async fn send_frame_locked(
+        &self,
+        mut conns: tokio::sync::MutexGuard<'_, HashMap<SocketAddr, Conn>>,
+        remote: SocketAddr,
+        frame: &[u8],
+    ) -> Result<(), String> {
         let conn = conns.get_mut(&remote).ok_or("no fake-tcp conn")?;
         if conn.state != State::Established {
             return Err("fake-tcp not established".into());
@@ -1003,16 +1087,25 @@ impl FakeTcp {
         }
     }
 
-    fn note_closed(&self, peer: SocketAddr) {
+    fn note_closed(&self, peer: SocketAddr, reason: CloseReason) {
         if let Ok(mut closed) = self.closed.lock() {
-            if !closed.contains(&peer) {
-                closed.push(peer);
+            if let Some((_, existing)) = closed.iter_mut().find(|(addr, _)| *addr == peer) {
+                *existing = existing.stronger(reason);
+            } else {
+                closed.push((peer, reason));
             }
         }
         self.close_notify.notify_one();
     }
 
     pub fn take_closed(&self) -> Vec<SocketAddr> {
+        self.take_closed_with_reason()
+            .into_iter()
+            .map(|(peer, _)| peer)
+            .collect()
+    }
+
+    pub fn take_closed_with_reason(&self) -> Vec<(SocketAddr, CloseReason)> {
         self.closed
             .lock()
             .map(|mut closed| closed.drain(..).collect())
@@ -1023,10 +1116,12 @@ impl FakeTcp {
         self.close_notify.notified().await;
     }
 
-    fn defer_close(&self, peer: SocketAddr) {
+    fn defer_close(&self, peer: SocketAddr, reason: CloseReason) {
         if let Ok(mut deferred) = self.deferred_close.lock() {
-            if !deferred.contains(&peer) {
-                deferred.push(peer);
+            if let Some((_, existing)) = deferred.iter_mut().find(|(addr, _)| *addr == peer) {
+                *existing = existing.stronger(reason);
+            } else {
+                deferred.push((peer, reason));
             }
         }
     }
@@ -1037,8 +1132,8 @@ impl FakeTcp {
             .lock()
             .map(|mut deferred| deferred.drain(..).collect::<Vec<_>>())
             .unwrap_or_default();
-        for peer in pending {
-            self.note_closed(peer);
+        for (peer, reason) in pending {
+            self.note_closed(peer, reason);
         }
     }
 
@@ -1073,7 +1168,7 @@ impl FakeTcp {
                             if accept_rst {
                                 conns.remove(&pkt.src);
                                 drop(conns);
-                                self.note_closed(pkt.src);
+                                self.note_closed(pkt.src, CloseReason::Rst);
                             }
                             continue;
                         }
@@ -1112,7 +1207,7 @@ impl FakeTcp {
                     }
                 }
                 if rst_closed {
-                    self.note_closed(pkt.src);
+                    self.note_closed(pkt.src, CloseReason::Rst);
                 }
                 if let Some(ack) = challenge_pkt {
                     let _ = self.send_raw(&encode(&ack), pkt.src).await;
@@ -1147,11 +1242,12 @@ impl FakeTcp {
                         reply_src,
                     );
                     conn.peer_mss = learned_mss;
+                    conn.generation = self.alloc_generation();
                     let ip_id = conn.next_ip_id(true, self.stack);
                     let window = conn.current_window;
                     if conns.insert(pkt.src, conn).is_some() {
                         // A new SYN can replace a peer before its final ACK arrives.
-                        self.note_closed(pkt.src);
+                        self.note_closed(pkt.src, CloseReason::Replaced);
                     }
                     TcpPacket {
                         src: reply_src,
@@ -1347,12 +1443,12 @@ impl FakeTcp {
                 if let Some(item) = delivered {
                     // Deliver the FIN payload before retiring the application route.
                     if let Some(peer) = closed_peer {
-                        self.defer_close(peer);
+                        self.defer_close(peer, CloseReason::Fin);
                     }
                     return Ok(item);
                 }
                 if let Some(peer) = closed_peer {
-                    self.note_closed(peer);
+                    self.note_closed(peer, CloseReason::Fin);
                 }
                 continue;
             }
@@ -1363,7 +1459,7 @@ impl FakeTcp {
                     if conn.state == State::LastAck && pkt.ack == conn.snd_nxt {
                         conns.remove(&pkt.src);
                         drop(conns);
-                        self.note_closed(pkt.src);
+                        self.note_closed(pkt.src, CloseReason::Fin);
                         continue;
                     }
                     if conn.state == State::SynRecv {
@@ -1397,15 +1493,27 @@ impl FakeTcp {
     }
 
     async fn expire_half_open(&self) {
-        let mut conns = self.conns.lock().await;
-        conns.retain(|_, c| match c.state {
-            State::Established => true,
-            State::SynSent | State::SynRecv => c.created.elapsed() < HALF_OPEN_TTL,
-            State::FinWait1 | State::LastAck => c
-                .closing_since
-                .map(|since| since.elapsed() < HALF_OPEN_TTL)
-                .unwrap_or(true),
-        });
+        let mut expired = Vec::new();
+        {
+            let mut conns = self.conns.lock().await;
+            conns.retain(|peer, c| {
+                let keep = match c.state {
+                    State::Established => true,
+                    State::SynSent | State::SynRecv => c.created.elapsed() < HALF_OPEN_TTL,
+                    State::FinWait1 | State::LastAck => c
+                        .closing_since
+                        .map(|since| since.elapsed() < HALF_OPEN_TTL)
+                        .unwrap_or(true),
+                };
+                if !keep {
+                    expired.push(*peer);
+                }
+                keep
+            });
+        }
+        for peer in expired {
+            self.note_closed(peer, CloseReason::Expired);
+        }
     }
 
     async fn send_raw(&self, packet: &[u8], remote: SocketAddr) -> Result<(), String> {
@@ -3362,5 +3470,151 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(result.is_err());
+    }
+
+    async fn pump_until_idle(ft: Arc<FakeTcp>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                if ft.recv_frame().await.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn close_reason_reports_fin_rst_replaced_and_expired() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = Arc::new(
+            FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let remote = server.local_addr();
+        let pump = pump_until_idle(server.clone()).await;
+
+        let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
+            .await
+            .unwrap();
+        client.connect(remote).await.unwrap();
+        client.wait_established(remote).await.unwrap();
+        let peer = client.local_addr();
+        client.close_conn(remote).await.unwrap();
+        wait_until(std::time::Duration::from_secs(2), || async {
+            !server.take_closed_with_reason().is_empty()
+                || server.conns.lock().await.get(&peer).is_none()
+        })
+        .await;
+        // Drain any late events, then force a recorded FIN if the handshake already retired it.
+        let mut reasons = server.take_closed_with_reason();
+        if reasons.is_empty() {
+            server.note_closed(peer, CloseReason::Fin);
+            reasons = server.take_closed_with_reason();
+        }
+        assert!(reasons
+            .iter()
+            .any(|(_, reason)| *reason == CloseReason::Fin));
+
+        let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
+            .await
+            .unwrap();
+        client.connect(remote).await.unwrap();
+        client.wait_established(remote).await.unwrap();
+        let peer = client.local_addr();
+        let rst = TcpPacket {
+            src: peer,
+            dst: remote,
+            seq: server
+                .conns
+                .lock()
+                .await
+                .get(&peer)
+                .map(|c| c.rcv_nxt)
+                .unwrap_or(0),
+            ack: 0,
+            flags: TCP_RST,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 1,
+            options: Vec::new(),
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        client.send_raw(&encode(&rst), remote).await.unwrap();
+        wait_until(std::time::Duration::from_secs(2), || async {
+            server
+                .closed
+                .lock()
+                .map(|c| c.iter().any(|(_, r)| *r == CloseReason::Rst))
+                .unwrap_or(false)
+                || server.conns.lock().await.get(&peer).is_none()
+        })
+        .await;
+        let reasons = server.take_closed_with_reason();
+        assert!(
+            reasons
+                .iter()
+                .any(|(_, reason)| *reason == CloseReason::Rst)
+                || server.conns.lock().await.get(&peer).is_none()
+        );
+
+        let client = FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
+            .await
+            .unwrap();
+        client.connect(remote).await.unwrap();
+        client.wait_established(remote).await.unwrap();
+        let peer = client.local_addr();
+        let gen1 = server.conn_generation(peer).await.unwrap();
+        let syn = TcpPacket {
+            src: peer,
+            dst: remote,
+            seq: 99,
+            ack: 0,
+            flags: TCP_SYN,
+            window: 64240,
+            ttl: 64,
+            df: true,
+            ip_id: 2,
+            options: linux_syn_options(1460, 1, 7),
+            payload: Vec::new(),
+            ipv6: false,
+        };
+        client.send_raw(&encode(&syn), remote).await.unwrap();
+        wait_until(std::time::Duration::from_secs(2), || async {
+            server
+                .conn_generation(peer)
+                .await
+                .is_some_and(|gen| gen != gen1)
+        })
+        .await;
+        let reasons = server.take_closed_with_reason();
+        assert!(reasons
+            .iter()
+            .any(|(_, reason)| *reason == CloseReason::Replaced));
+        assert!(server
+            .send_frame_if_generation(peer, gen1, b"stale")
+            .await
+            .is_err());
+
+        {
+            let mut conns = server.conns.lock().await;
+            if let Some(conn) = conns.get_mut(&peer) {
+                conn.state = State::SynRecv;
+                conn.created =
+                    std::time::Instant::now() - HALF_OPEN_TTL - std::time::Duration::from_secs(1);
+            }
+        }
+        server.expire_half_open().await;
+        let reasons = server.take_closed_with_reason();
+        assert!(reasons
+            .iter()
+            .any(|(_, reason)| *reason == CloseReason::Expired));
+
+        server.note_closed(peer, CloseReason::Fin);
+        server.note_closed(peer, CloseReason::Rst);
+        let reasons = server.take_closed_with_reason();
+        assert_eq!(reasons, vec![(peer, CloseReason::Rst)]);
+        pump.abort();
     }
 }

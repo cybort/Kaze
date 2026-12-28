@@ -54,6 +54,7 @@ async fn connect_fallback_tcp(dest: &str) -> Result<TcpStream, String> {
 pub fn spawn_faketcp(
     ft: std::sync::Arc<crate::faketcp::FakeTcp>,
     peer: SocketAddr,
+    generation: u64,
     first: Vec<u8>,
     dest: String,
     inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -63,7 +64,7 @@ pub fn spawn_faketcp(
             let _ = ft.close_conn(peer).await;
             return;
         };
-        let _ = splice_faketcp(ft, peer, first, dest, inbound).await;
+        let _ = splice_faketcp(ft, peer, generation, first, dest, inbound).await;
     })
 }
 
@@ -71,6 +72,7 @@ pub fn spawn_faketcp(
 pub async fn relay_faketcp(
     ft: std::sync::Arc<crate::faketcp::FakeTcp>,
     peer: SocketAddr,
+    generation: u64,
     first: Vec<u8>,
     dest: String,
     inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -79,19 +81,21 @@ pub async fn relay_faketcp(
         return;
     };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-    let _ = splice_faketcp_inner(ft, peer, first, dest, inbound, deadline).await;
+    let _ = splice_faketcp_inner(ft, peer, generation, first, dest, inbound, deadline).await;
 }
 
 pub async fn splice_faketcp(
     ft: std::sync::Arc<crate::faketcp::FakeTcp>,
     peer: SocketAddr,
+    generation: u64,
     first: Vec<u8>,
     dest: String,
     inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
 ) -> Result<(), String> {
     let idle = std::time::Duration::from_secs(30);
     let deadline = tokio::time::Instant::now() + idle;
-    let result = splice_faketcp_inner(ft.clone(), peer, first, dest, inbound, deadline).await;
+    let result =
+        splice_faketcp_inner(ft.clone(), peer, generation, first, dest, inbound, deadline).await;
     let _ = ft.close_conn(peer).await;
     result
 }
@@ -99,6 +103,7 @@ pub async fn splice_faketcp(
 async fn splice_faketcp_inner(
     ft: std::sync::Arc<crate::faketcp::FakeTcp>,
     peer: SocketAddr,
+    generation: u64,
     first: Vec<u8>,
     dest: String,
     mut inbound: tokio::sync::mpsc::Receiver<Vec<u8>>,
@@ -112,11 +117,16 @@ async fn splice_faketcp_inner(
         .map_err(|_| "fallback write timed out".to_string())?
         .map_err(|e| format!("fallback write: {e}"))?;
     let idle = std::time::Duration::from_secs(30);
+    let mut drain_deadline: Option<tokio::time::Instant> = None;
+    let mut inbound_open = true;
     let mut buf = vec![0u8; 1400];
     loop {
+        if drain_deadline.is_some_and(|until| tokio::time::Instant::now() >= until) {
+            break;
+        }
         tokio::select! {
             biased;
-            frame = tokio::time::timeout(idle, inbound.recv()) => {
+            frame = tokio::time::timeout(idle, inbound.recv()), if inbound_open => {
                 match frame {
                     Ok(Some(pkt)) => {
                         if pkt.len() > 16384 {
@@ -131,14 +141,27 @@ async fn splice_faketcp_inner(
                             break;
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => {
+                        inbound_open = false;
+                        drain_deadline = Some(
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                        );
+                        // Half-close the backend so a FIN drain can observe EOF
+                        // while remaining backend bytes still flow back until the
+                        // absolute 30 s deadline.
+                        let _ = outbound.shutdown().await;
+                    }
+                    Err(_) => break,
                 }
             }
             read = tokio::time::timeout(idle, outbound.read(&mut buf)) => {
                 match read {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                     Ok(Ok(n)) => {
-                        if ft.send_frame(peer, &buf[..n]).await.is_err() {
+                        if ft.send_frame_if_generation(peer, generation, &buf[..n])
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -222,8 +245,16 @@ mod tests {
             let server = server.clone();
             tokio::spawn(async move {
                 let (peer, first) = server.recv_frame().await.unwrap();
+                let generation = server.conn_generation(peer).await.unwrap_or(0);
                 let (tx, rx) = tokio::sync::mpsc::channel(8);
-                spawn_faketcp(server.clone(), peer, first, http_addr.to_string(), rx);
+                spawn_faketcp(
+                    server.clone(),
+                    peer,
+                    generation,
+                    first,
+                    http_addr.to_string(),
+                    rx,
+                );
                 while let Ok((p, pkt)) = server.recv_frame().await {
                     if p == peer && tx.send(pkt).await.is_err() {
                         break;

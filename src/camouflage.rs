@@ -242,7 +242,7 @@ pub async fn server_handshake(
     Ok((session, leftover))
 }
 
-async fn send_segmented(ft: &FakeTcp, remote: SocketAddr, data: &[u8]) -> Result<(), String> {
+pub async fn send_segmented(ft: &FakeTcp, remote: SocketAddr, data: &[u8]) -> Result<(), String> {
     let mss = ft
         .peer_mss(remote)
         .await

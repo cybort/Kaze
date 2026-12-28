@@ -1373,3 +1373,37 @@ fn cached_init_can_get_a_direct_response_without_authenticating_a_path() {
     init[76] ^= 1;
     assert!(server.path_refresh_response(&init, 12.0).is_none());
 }
+
+#[test]
+fn last_tx_tracks_session_sends_and_user_activity_skips_keepalive() {
+    let (mut client, mut server) = make_pair();
+    let before = client.last_tx;
+    assert!(client.send_datagram(b"hello-idle", 11.0, None));
+    assert!(client.last_tx >= 11.0);
+    assert!(client.last_tx >= before);
+    assert!(client.last_user_tx >= 11.0);
+    let user_tx = client.last_user_tx;
+    client.send_encrypted(
+        kaze::wire::MsgType::Keepalive,
+        &[],
+        "udp-0",
+        20.0,
+        "keepalive",
+        false,
+    );
+    assert!(client.last_tx >= 20.0);
+    assert_eq!(client.last_user_tx, user_tx);
+    for (pid, pkt) in client.outbox.drain(..) {
+        server.on_packet(&pkt, &pid, 20.01);
+    }
+    assert!(server.last_rx >= 20.01);
+}
+
+#[test]
+fn directional_rate_cap_clamps_wire_budget_tokens() {
+    let mut budget = kaze::control::WireBudget::new(50_000_000, 10_000_000, 1_000_000, 500_000);
+    budget.set_rate_bps(50_000_000);
+    assert_eq!(budget.rate_bps(), 10_000_000);
+    assert!(budget.try_consume(1000, 1.0));
+    assert!(budget.try_consume(1000, 2.0));
+}

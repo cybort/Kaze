@@ -10,7 +10,7 @@
 | [1.5.0](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.0) | RS 数据组扩大至 40，最高 95% 冗余，逐会话协商，按探测阶段分析丢包，多管并行 | 保留流与数据报分离。新增的修复能力按会话协商。直接提升冗余上限可能挤占有效载荷，先按缺口补发 |
 | [1.5.1](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.1) 至 [1.5.3](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.3) | 带宽硬上限、解码缓存、高 RTT 稳定性、脚本版号、自动协商加密套件 | 保留线速令牌桶，限制增量修复缓存，增加 version --short。未改认证与密码套件 |
 | [1.5.4](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.4) 至 [1.5.6](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.5.6) | 高 BDP 最多八管、扩缩容滞回、短突发平滑、增量 RS-HARQ、低流量优先单管 | Kaze 的数据报已有 HARQ。本次将增量修复扩展到有序流，仍以原有 SACK 重传兜底。沿用已建立的路径，避免为短请求额外建连 |
-| [1.6.0](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.6.0) 至 [1.6.3](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.6.3) | 端口复用、域名热切换、多端口、昼夜带宽先验、浏览器外形更新 | 地址解析增加离散端口与区间混用。保留显式端口和系统解析器。客户端主机名远端可省略端口（默认 443，含 QUIC），并按 `--dns-refresh-secs` 周期重解析；仅 UDP 与 fake-TCP 路径在当前 IP 退出结果集时自动切换，QUIC 与 TLS 连接保持原对端。未增加昼夜学习或内核分流 |
+| [1.6.0](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.6.0) 至 [1.6.3](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.6.3) | 端口复用、域名热切换、多端口、昼夜带宽先验、浏览器外形更新 | 地址解析增加离散端口与区间混用。保留显式端口和系统解析器。客户端主机名远端可省略端口（默认 443，含 QUIC），并按 `--dns-refresh-secs` 周期重解析。周期 DNS 刷新只作用于 UDP 与 fake-TCP 路径，不会迁移已建立的 QUIC/TLS 连接。握手完成后若超过 2 秒没有收到对端数据，QUIC/TLS 客户端会另行做停滞轮换：重新解析 `--server`（不是 `--tls-server`），若返回多个远端则重连到下一个地址。未增加昼夜学习或内核分流 |
 | [1.7.0](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.7.0) | 滑窗 StreamFEC、滚动 XOR 和 Cauchy SIMD、乱序容忍、单向时延反馈、动态批量发送 | 先解决临时乱序导致的误报，维持 28 字节反馈与原条带。滑窗会改变修复包的覆盖范围，需要单独协商和评测。没有新增单向时钟估算 |
 | [1.7.1](https://github.com/filefox/kcp-over-tcp/releases/tag/v1.7.1) | 后台扩管、按双向负载为交互流选路、按会话调度、多网卡绑定与部署脚本 | 双端轮转发送，首包优先选择负载较低的可用路径。为服务端目标 TCP 连接增加源 IP 绑定，并可用 `--outbound-interface` 把出站套接字绑到指定网卡 |
 
@@ -27,6 +27,16 @@
 双方同时协商 STREAM、STRIPE、HARQ 和 STRIPE_HARQ（位 10）才会发出加密的 StripeNack（0x1a）。请求体 12 字节，包含流 ID、首序号、条带长度、编码组号和缺口数。已有的 StreamRepair 格式保持不变。发送端按会话最多保留 32 个编码组、2 MiB 源符号缓冲容量，1.5 秒过期。元数据和接收缓存另计。
 
 接收端必须先收到至少一行校验数据，才知道组边界。等待乱序窗口之后，每组至多请求一次，默认缺口上限为 2。发送端只选择未发送的校验行，消费缓存后重复请求无效。发送预算、HARQ 比例和行号上限仍生效。所有校验包丢失、反馈丢失、缓存淘汰或缺口过大时走原有重传。旧对端不接收新消息。
+
+## Phase 3 工程取舍
+
+方向带宽上限 `--max-up-mbps` / `--max-down-mbps`（`KAZE_MAX_UP_MBPS` / `KAZE_MAX_DOWN_MBPS`）按客户端视角解释：`up` 限制客户端发往服务端的本地 TX，`down` 限制服务端发往客户端的本地 TX。上限是每会话线速（含 FEC 与封装开销），不是服务端全部会话的合计。有效本地 TX 的优先级为：本端方向 CLI 旗标 > 对应环境变量 > `--max-mbps` > 默认 200。本端若配置了对向旗标，只记录一次警告，因为本地 pacing 只能限制本地 TX。
+
+客户端 fake-TCP 可用 `--idle-rotate-secs` / `KAZE_IDLE_ROTATE_SECS` 在会话空闲后更换临时源端口。默认 0 关闭；非 0 且小于 30 会在启动时报错。UDP、QUIC、TLS 会忽略该选项，避免 UDP 耗尽服务端 16 路径表。轮换与 `--dns-refresh-secs` 路径替换互斥，失败时保留旧路径并按 `2 * idle_rotate_secs` 起指数退避，上限 1800 秒。
+
+**`share_port`（`:443` 共存）暂缓。** Linux `SOCK_RAW` 在 `LOCAL_IN` 之后收包，仅靠动态 nftables set 无法把 Kaze 流量与同机 `:443` TCP 监听隔离。真正实现需要纯 Rust `nfnetlink_queue`（NFQUEUE），并具备崩溃旁路、IPv4/IPv6 对等，以及与 `--auto-firewall` / `--fallback` 的协同，适合单独的 Linux PR。当前 `--fallback` 已能把探测转到真实后端。
+
+**滑窗 `StreamFEC` 暂缓。** 它会改变线格式并需要能力协商。现有 `scripts/mixed_load.py` 只跑回环且使用 `--max-mbps 16`。等到 netem 丢包基准能把尾延迟与 Kaze 现有条带 RS-FEC + `StripeNack` 对比后再做。
 
 ## 验证方法
 

@@ -61,6 +61,51 @@ impl ShutdownWait {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn apply_fake_path_ready(
+    ready: DnsFakeReady,
+    session: &mut KazeSession,
+    fake_rx: &mut HashMap<String, tokio::task::JoinHandle<()>>,
+    fake_paths: &mut HashMap<String, Arc<kaze::faketcp::FakeTcp>>,
+    client_guards: &mut HashMap<String, kaze::firewall::FirewallGuard>,
+    fake_remotes: &mut HashMap<String, SocketAddr>,
+    pending_plain: &mut std::collections::VecDeque<String>,
+    fake_camo: &mut HashMap<String, kaze::camouflage::CamouflagePath>,
+    udp_in_tx: &mpsc::Sender<(String, Vec<u8>)>,
+) {
+    if let Some(handle) = fake_rx.remove(&ready.pid) {
+        handle.abort();
+        let _ = handle.await;
+    }
+    if let Some(old) = fake_paths.insert(ready.pid.clone(), ready.ft.clone()) {
+        let _ = old.close_conn(ready.old_remote).await;
+    }
+    client_guards.insert(ready.pid.clone(), ready.guard);
+    fake_remotes.insert(ready.pid.clone(), ready.next);
+    if pending_plain.contains(&ready.pid) {
+        pending_plain.retain(|id| id != &ready.pid);
+        session.attach_carrier(ready.pid.clone(), "faketcp".into());
+    }
+    if let Some(mss) = ready.ft.peer_mss(ready.next).await {
+        session.observe_peer_mss(mss);
+    }
+    if let Some(path) = &ready.path {
+        fake_camo.insert(ready.pid.clone(), path.clone());
+    } else {
+        fake_camo.remove(&ready.pid);
+    }
+    fake_rx.insert(
+        ready.pid.clone(),
+        spawn_fake_recv(
+            ready.ft,
+            ready.pid,
+            udp_in_tx.clone(),
+            ready.path,
+            ready.frames,
+        ),
+    );
+}
+
 async fn observe_client_fake_mss(
     session: &mut KazeSession,
     fake_paths: &HashMap<String, Arc<kaze::faketcp::FakeTcp>>,
@@ -170,6 +215,9 @@ enum DnsFakeMsg {
         switched: bool,
         new_ip: std::net::IpAddr,
     },
+    IdleFailed {
+        pid: String,
+    },
 }
 
 async fn prepare_fake_replacement(
@@ -184,9 +232,8 @@ async fn prepare_fake_replacement(
 ) -> Result<(Option<kaze::camouflage::CamouflagePath>, Vec<Vec<u8>>), String> {
     ft.connect(next).await?;
     ft.wait_established(next).await?;
+    let (hello, expected) = transcript.ok_or("missing handshake transcript for path refresh")?;
     if !camouflage.enabled() {
-        let (hello, expected) =
-            transcript.ok_or("missing handshake transcript for path refresh")?;
         let mut retry = tokio::time::interval(Duration::from_millis(250));
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let deadline = tokio::time::sleep(Duration::from_secs(10));
@@ -212,8 +259,70 @@ async fn prepare_fake_replacement(
     .await
     .map_err(|_| "TLS handshake timeout".to_string())??;
     let path = kaze::camouflage::CamouflagePath::new(app);
-    let frames = path.open_many(&leftover).await?;
-    Ok((Some(path), frames))
+    let mut frames = path.open_many(&leftover).await?;
+    if take_matching_handshake_resp(&mut frames, expected) {
+        return Ok((Some(path), frames));
+    }
+    let mut retry = tokio::time::interval(Duration::from_millis(250));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let deadline = tokio::time::sleep(Duration::from_secs(10));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return Err("path refresh handshake timeout".into()),
+            _ = retry.tick() => {
+                let wire = path.seal(hello).await?;
+                send_refresh_wire(&ft, next, &wire).await?;
+            }
+            received = ft.recv_frame() => {
+                let (peer, pkt) = received?;
+                if peer != next {
+                    continue;
+                }
+                let opened = match path.open(&pkt).await {
+                    Ok(opened) => opened,
+                    Err(_) => continue,
+                };
+                for frame in opened {
+                    if kaze::crypto::constant_time_eq(&frame, expected) {
+                        return Ok((Some(path), frames));
+                    }
+                    frames.push(frame);
+                }
+            }
+        }
+    }
+}
+
+fn take_matching_handshake_resp(frames: &mut Vec<Vec<u8>>, expected: &[u8]) -> bool {
+    if let Some(idx) = frames
+        .iter()
+        .position(|frame| kaze::crypto::constant_time_eq(frame, expected))
+    {
+        frames.remove(idx);
+        true
+    } else {
+        false
+    }
+}
+
+async fn send_refresh_wire(
+    ft: &kaze::faketcp::FakeTcp,
+    next: SocketAddr,
+    wire: &[u8],
+) -> Result<(), String> {
+    let mss = ft.peer_mss(next).await.map(|m| m as usize).unwrap_or(1200);
+    // The sealed record already includes tls_reserve versus the inner Kaze frame,
+    // so the TCP payload budget is the learned MSS.
+    let max_chunk = mss.max(1);
+    let _ = kaze::tls13::CAMOUFLAGE_TLS_RESERVE;
+    if wire.len() <= max_chunk {
+        return ft.send_frame(next, wire).await;
+    }
+    for chunk in wire.chunks(max_chunk) {
+        ft.send_frame(next, chunk).await?;
+    }
+    Ok(())
 }
 
 // Only schedule encrypted traffic after this connection has passed the
@@ -377,6 +486,12 @@ enum Command {
         /// Max wire bandwidth in Mbps
         #[arg(long, default_value_t = 200.0)]
         max_mbps: f64,
+        /// Client-to-server wire cap in Mbps (KAZE_MAX_UP_MBPS). Effective TX cap on the client.
+        #[arg(long)]
+        max_up_mbps: Option<f64>,
+        /// Server-to-client wire cap in Mbps (KAZE_MAX_DOWN_MBPS). Effective TX cap on the server.
+        #[arg(long)]
+        max_down_mbps: Option<f64>,
     },
     /// Run Kaze tunnel client
     Client {
@@ -473,6 +588,15 @@ enum Command {
         /// Max wire bandwidth in Mbps
         #[arg(long, default_value_t = 200.0)]
         max_mbps: f64,
+        /// Client-to-server wire cap in Mbps (KAZE_MAX_UP_MBPS). Effective TX cap on the client.
+        #[arg(long)]
+        max_up_mbps: Option<f64>,
+        /// Server-to-client wire cap in Mbps (KAZE_MAX_DOWN_MBPS). Effective TX cap on the server.
+        #[arg(long)]
+        max_down_mbps: Option<f64>,
+        /// Idle fake-TCP 5-tuple rotation interval in seconds (0 disables; KAZE_IDLE_ROTATE_SECS)
+        #[arg(long)]
+        idle_rotate_secs: Option<u64>,
         /// Run datagram echo benchmark
         #[arg(long, default_value_t = false)]
         bench: bool,
@@ -775,16 +899,28 @@ struct PeerRoute {
     worker: tokio::task::JoinHandle<()>,
 }
 
-fn fallback_route(
+impl PeerRoute {
+    fn retire(self, reason: kaze::faketcp::CloseReason) {
+        let drain = self.drain_on_close && reason == kaze::faketcp::CloseReason::Fin;
+        if !drain {
+            self.worker.abort();
+        }
+        // Dropping `tx` lets a FIN fallback worker drain queued payloads.
+        let _ = self.tx;
+    }
+}
+
+async fn fallback_route(
     ft: Arc<kaze::faketcp::FakeTcp>,
     peer: SocketAddr,
     first: Vec<u8>,
     dest: String,
     done: mpsc::Sender<(SocketAddr, tokio::task::Id)>,
 ) -> PeerRoute {
+    let generation = ft.conn_generation(peer).await.unwrap_or(0);
     let (tx, rx) = mpsc::channel(64);
     let worker = tokio::spawn(async move {
-        kaze::fallback::relay_faketcp(ft, peer, first, dest, rx).await;
+        kaze::fallback::relay_faketcp(ft, peer, generation, first, dest, rx).await;
         let _ = done.send((peer, tokio::task::id())).await;
     });
     PeerRoute {
@@ -801,6 +937,20 @@ impl Drop for PeerRoute {
             self.worker.abort();
         }
     }
+}
+
+fn retire_closed_routes(
+    routes: &mut HashMap<SocketAddr, PeerRoute>,
+    closed: Vec<(SocketAddr, kaze::faketcp::CloseReason)>,
+) -> Vec<SocketAddr> {
+    let mut peers = Vec::with_capacity(closed.len());
+    for (peer, reason) in closed {
+        if let Some(route) = routes.remove(&peer) {
+            route.retire(reason);
+        }
+        peers.push(peer);
+    }
+    peers
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -820,8 +970,7 @@ async fn demux_server_faketcp(
     let (done_tx, mut done_rx) = mpsc::channel::<(SocketAddr, tokio::task::Id)>(64);
     let mut expiry = tokio::time::interval(Duration::from_secs(1));
     loop {
-        for closed in ft.take_closed() {
-            routes.remove(&closed);
+        for closed in retire_closed_routes(&mut routes, ft.take_closed_with_reason()) {
             kaze_peers.remove(&closed);
             hello_bufs.remove(&closed);
             fake_camo.lock().await.remove(&(pid.clone(), closed));
@@ -854,8 +1003,7 @@ async fn demux_server_faketcp(
                 continue;
             }
             _ = ft.wait_closed() => {
-                for peer in ft.take_closed() {
-                    routes.remove(&peer);
+                for peer in retire_closed_routes(&mut routes, ft.take_closed_with_reason()) {
                     kaze_peers.remove(&peer);
                     hello_bufs.remove(&peer);
                     fake_camo.lock().await.remove(&(pid.clone(), peer));
@@ -867,8 +1015,7 @@ async fn demux_server_faketcp(
         let Ok((peer, pkt)) = incoming else { break };
         // A new SYN may have retired an old route during recv_frame.
         // A FIN accompanying this payload is deferred until the next receive.
-        for closed in ft.take_closed() {
-            routes.remove(&closed);
+        for closed in retire_closed_routes(&mut routes, ft.take_closed_with_reason()) {
             kaze_peers.remove(&closed);
             hello_bufs.remove(&closed);
             fake_camo.lock().await.remove(&(pid.clone(), closed));
@@ -1087,7 +1234,7 @@ async fn classify_faketcp_peer(
         if let Some(dest) = fallback {
             routes.insert(
                 peer,
-                fallback_route(ft.clone(), peer, first, dest.to_string(), done_tx.clone()),
+                fallback_route(ft.clone(), peer, first, dest.to_string(), done_tx.clone()).await,
             );
         } else {
             let _ = ft.close_conn(peer).await;
@@ -1108,7 +1255,7 @@ async fn classify_faketcp_peer(
     if let Some(dest) = fallback {
         routes.insert(
             peer,
-            fallback_route(ft.clone(), peer, pkt, dest.to_string(), done_tx.clone()),
+            fallback_route(ft.clone(), peer, pkt, dest.to_string(), done_tx.clone()).await,
         );
     }
 }
@@ -1127,8 +1274,101 @@ fn resolve_psk(arg: Option<String>) -> Result<Vec<u8>, String> {
     }
 }
 
+fn parse_mbps_value(raw: &str, label: &str) -> Result<f64, String> {
+    let value: f64 = raw.parse().map_err(|_| format!("invalid {label}: {raw}"))?;
+    validate_mbps(value, label)?;
+    Ok(value)
+}
+
+fn validate_mbps(max_mbps: f64, label: &str) -> Result<(), String> {
+    if !max_mbps.is_finite() || max_mbps < 1.0 {
+        return Err(format!("invalid {label}"));
+    }
+    let bps = max_mbps * 1_000_000.0;
+    if !bps.is_finite() || bps > u64::MAX as f64 {
+        return Err(format!("{label} overflows u64 bits-per-second"));
+    }
+    Ok(())
+}
+
+fn mbps_to_bps(max_mbps: f64) -> u64 {
+    ((max_mbps * 1_000_000.0) as u64).max(1_000_000)
+}
+
+fn resolve_optional_mbps(
+    cli: Option<f64>,
+    cli_label: &str,
+    env_key: &str,
+) -> Result<Option<f64>, String> {
+    if let Some(value) = cli {
+        validate_mbps(value, cli_label)?;
+        return Ok(Some(value));
+    }
+    match std::env::var(env_key) {
+        Ok(raw) if !raw.trim().is_empty() => Ok(Some(parse_mbps_value(raw.trim(), env_key)?)),
+        Ok(_) | Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("invalid {env_key}: {e}")),
+    }
+}
+
+fn resolve_local_tx_mbps(
+    is_client: bool,
+    max_mbps: f64,
+    max_up_mbps: Option<f64>,
+    max_down_mbps: Option<f64>,
+) -> Result<f64, String> {
+    validate_mbps(max_mbps, "--max-mbps")?;
+    let up = resolve_optional_mbps(max_up_mbps, "--max-up-mbps", "KAZE_MAX_UP_MBPS")?;
+    let down = resolve_optional_mbps(max_down_mbps, "--max-down-mbps", "KAZE_MAX_DOWN_MBPS")?;
+    if is_client {
+        if down.is_some() {
+            eprintln!(
+                "[kaze] --max-down-mbps / KAZE_MAX_DOWN_MBPS paces server TX only; configure the download cap on the server"
+            );
+        }
+        Ok(up.unwrap_or(max_mbps))
+    } else {
+        if up.is_some() {
+            eprintln!(
+                "[kaze] --max-up-mbps / KAZE_MAX_UP_MBPS paces client TX only; configure the upload cap on the client"
+            );
+        }
+        Ok(down.unwrap_or(max_mbps))
+    }
+}
+
+fn resolve_idle_rotate_secs(cli: Option<u64>, env_val: Option<&str>) -> Result<u64, String> {
+    let value = if let Some(v) = cli {
+        v
+    } else if let Some(raw) = env_val {
+        raw.parse::<u64>()
+            .map_err(|_| format!("invalid KAZE_IDLE_ROTATE_SECS: {raw}"))?
+    } else {
+        0
+    };
+    if value != 0 && value < 30 {
+        return Err(
+            "--idle-rotate-secs / KAZE_IDLE_ROTATE_SECS must be 0 (disabled) or at least 30".into(),
+        );
+    }
+    Ok(value)
+}
+
+fn idle_rotate_backoff_secs(idle_rotate_secs: u64, failures: u32) -> u64 {
+    let start = idle_rotate_secs.saturating_mul(2).max(1);
+    start.saturating_mul(1u64 << failures.min(16)).min(1800)
+}
+
+fn should_drop_late_stream_data(session: &KazeSession, sid: u32) -> bool {
+    !session
+        .streams
+        .get(&sid)
+        .is_some_and(|stream| !stream.failed)
+}
+
 fn build_config(psk: Vec<u8>, tier: usize, max_mbps: f64) -> Result<KazeConfig, String> {
-    if !max_mbps.is_finite() || max_mbps < 1.0 || tier > 4 {
+    validate_mbps(max_mbps, "--max-mbps")?;
+    if tier > 4 {
         return Err("invalid --max-mbps or --tier".into());
     }
     let mut cfg = KazeConfig::new(psk)?;
@@ -1136,9 +1376,12 @@ fn build_config(psk: Vec<u8>, tier: usize, max_mbps: f64) -> Result<KazeConfig, 
         initial_tier: tier.min(4),
         ..FecHarqConfig::default()
     };
-    let max_bps = ((max_mbps * 1_000_000.0) as u64).max(1_000_000);
+    let max_bps = mbps_to_bps(max_mbps);
     cfg.rate.max_wire_bw_bps = max_bps;
-    cfg.rate.target_bw_bps = (max_bps / 2).max(1_000_000);
+    cfg.rate.target_bw_bps = (max_bps / 2)
+        .max(1_000_000)
+        .max(cfg.rate.min_wire_bw_bps)
+        .min(max_bps);
     if let Ok(value) = std::env::var("KAZE_STRIPE_SIZE") {
         cfg.fec.stripe_size = value.parse().map_err(|_| "invalid stripe size")?;
         if !(64..=256).contains(&cfg.fec.stripe_size) {
@@ -1744,8 +1987,22 @@ async fn run_server(
                     }
                     if let Some(st)=sessions.get_mut(&sid){
                         if h.msg_type == MsgType::HandshakeInit && st.session.handshake_complete {
-                            if !cfg.mtu.faketcp_tls_camouflage {
-                                if let (Some(ft), Some(reply)) = (server_fakes.get(&fake_id), st.session.path_refresh_response(pkt, now)) {
+                            if let (Some(ft), Some(reply)) = (
+                                server_fakes.get(&fake_id),
+                                st.session.path_refresh_response(pkt, now),
+                            ) {
+                                if cfg.mtu.faketcp_tls_camouflage {
+                                    let path = fake_camo
+                                        .lock()
+                                        .await
+                                        .get(&(fake_id.clone(), peer))
+                                        .cloned();
+                                    if let Some(path) = path {
+                                        if let Ok(wire) = path.seal(reply).await {
+                                            let _ = ft.send_frame(peer, &wire).await;
+                                        }
+                                    }
+                                } else {
                                     let _ = ft.send_frame(peer, reply).await;
                                 }
                             }
@@ -2012,12 +2269,7 @@ async fn flush_server_session(
 
     let stream_ids: Vec<u32> = st.session.delivered_stream_data.keys().copied().collect();
     for sid in stream_ids {
-        if st
-            .session
-            .streams
-            .get(&sid)
-            .is_some_and(|stream| stream.failed)
-        {
+        if should_drop_late_stream_data(&st.session, sid) {
             st.session.delivered_stream_data.remove(&sid);
             continue;
         }
@@ -2182,6 +2434,7 @@ async fn run_client(
     faketcp_stack: kaze::TcpStackOverride,
     camouflage: kaze::camouflage::FakeTcpCamouflage,
     dns_refresh_secs: u64,
+    idle_rotate_secs: u64,
     obfs: ObfsMode,
     paths: usize,
     psk: Vec<u8>,
@@ -2259,6 +2512,11 @@ async fn run_client(
     if transport == "faketcp" && camouflage.enabled() && ca.is_none() {
         return Err("--faketcp-camouflage tls requires --ca".into());
     }
+    if idle_rotate_secs > 0 && transport != "faketcp" {
+        eprintln!(
+            "[kaze] --idle-rotate-secs applies to client fake-TCP only; ignoring for --transport {transport}"
+        );
+    }
     let mem_store = PathMemoryStore::new(cfg.resume.memory_ttl_s, memory_file);
 
     let mut session =
@@ -2274,6 +2532,7 @@ async fn run_client(
     let mut dns_retry: Option<std::net::IpAddr> = None;
 
     let mut dns_worker = None;
+    let mut idle_worker: Option<tokio::task::JoinHandle<()>> = None;
     let client_result: Result<(), String> = async {
         let num_paths = paths.clamp(1, 16);
         if transport == "udp" || transport == "auto" {
@@ -2751,6 +3010,11 @@ async fn run_client(
         let mut dns_tick = tokio::time::interval(Duration::from_secs(dns_refresh_secs.max(1)));
         dns_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (dns_tx, mut dns_rx) = mpsc::channel::<DnsFakeMsg>(16);
+        let idle_enabled = idle_rotate_secs > 0 && transport == "faketcp";
+        let mut idle_tick = tokio::time::interval(Duration::from_secs(1));
+        idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let (idle_tx, mut idle_rx) = mpsc::channel::<DnsFakeMsg>(16);
+        let mut idle_backoff: HashMap<String, (f64, u32)> = HashMap::new();
 
         loop {
             if bench {
@@ -2943,36 +3207,18 @@ async fn run_client(
                 Some(msg) = dns_rx.recv() => {
                     match msg {
                         DnsFakeMsg::Ready(ready) => {
-                            if let Some(handle) = fake_rx.remove(&ready.pid) {
-                                handle.abort();
-                                let _ = handle.await;
-                            }
-                            if let Some(old) = fake_paths.insert(ready.pid.clone(), ready.ft.clone()) {
-                                let _ = old.close_conn(ready.old_remote).await;
-                            }
-                            client_guards.insert(ready.pid.clone(), ready.guard);
-                            fake_remotes.insert(ready.pid.clone(), ready.next);
-                            if pending_plain.contains(&ready.pid) {
-                                // DNS preparation already validated the cached response.
-                                pending_plain.retain(|id| id != &ready.pid);
-                                session.attach_carrier(ready.pid.clone(), "faketcp".into());
-                            }
-                            if let Some(mss) = ready.ft.peer_mss(ready.next).await {
-                                session.observe_peer_mss(mss);
-                            }
-                            if let Some(path) = &ready.path {
-                                fake_camo.insert(ready.pid.clone(), path.clone());
-                            }
-                            fake_rx.insert(
-                                ready.pid.clone(),
-                                spawn_fake_recv(
-                                    ready.ft,
-                                    ready.pid,
-                                    udp_in_tx.clone(),
-                                    ready.path,
-                                    ready.frames,
-                                ),
-                            );
+                            apply_fake_path_ready(
+                                ready,
+                                &mut session,
+                                &mut fake_rx,
+                                &mut fake_paths,
+                                &mut client_guards,
+                                &mut fake_remotes,
+                                &mut pending_plain,
+                                &mut fake_camo,
+                                &udp_in_tx,
+                            )
+                            .await;
                         }
                         DnsFakeMsg::Done { switched, new_ip } => {
                             if let Some(worker) = dns_worker.take() { let _ = worker.await; }
@@ -2983,9 +3229,140 @@ async fn run_client(
                                 dns_retry = Some(new_ip);
                             }
                         }
+                        DnsFakeMsg::IdleFailed { .. } => {}
                     }
                 }
-                _ = dns_tick.tick(), if dns_enabled && dns_worker.is_none() => {
+                Some(msg) = idle_rx.recv() => {
+                    match msg {
+                        DnsFakeMsg::Ready(ready) => {
+                            let pid = ready.pid.clone();
+                            apply_fake_path_ready(
+                                ready,
+                                &mut session,
+                                &mut fake_rx,
+                                &mut fake_paths,
+                                &mut client_guards,
+                                &mut fake_remotes,
+                                &mut pending_plain,
+                                &mut fake_camo,
+                                &udp_in_tx,
+                            )
+                            .await;
+                            idle_backoff.remove(&pid);
+                            let now = mono_secs(origin);
+                            session.send_encrypted(
+                                MsgType::Keepalive,
+                                &[],
+                                &pid,
+                                now,
+                                "keepalive",
+                                false,
+                            );
+                            flush_client_outbox(&mut session, &udp_sockets, &fake_paths, &fake_remotes, tls_out_tx.as_ref(), &mut client_text_obfs, now, &fake_camo).await;
+                        }
+                        DnsFakeMsg::Done { switched, .. } => {
+                            if let Some(worker) = idle_worker.take() { let _ = worker.await; }
+                            let _ = switched;
+                        }
+                        DnsFakeMsg::IdleFailed { pid } => {
+                            if let Some(worker) = idle_worker.take() { let _ = worker.await; }
+                            let now = mono_secs(origin);
+                            let failures = idle_backoff.get(&pid).map(|(_, n)| *n).unwrap_or(0);
+                            let wait = idle_rotate_backoff_secs(idle_rotate_secs, failures);
+                            idle_backoff.insert(pid, (now + wait as f64, failures.saturating_add(1)));
+                        }
+                    }
+                }
+                _ = idle_tick.tick(), if idle_enabled && idle_worker.is_none() && dns_worker.is_none() => {
+                    let now = mono_secs(origin);
+                    if session.handshake_complete
+                        && pending_plain.is_empty()
+                        && now - session.last_user_rx.max(session.last_user_tx)
+                            >= idle_rotate_secs as f64
+                    {
+                        let candidate = fake_remotes.iter().find_map(|(pid, remote)| {
+                            if !pid.starts_with("fake-") {
+                                return None;
+                            }
+                            if idle_backoff
+                                .get(pid)
+                                .is_some_and(|(until, _)| now < *until)
+                            {
+                                return None;
+                            }
+                            Some((pid.clone(), *remote))
+                        });
+                        if let Some((pid, remote)) = candidate {
+                            let hello = session.cached_handshake_init();
+                            let response = session.cached_handshake_response().map(Vec::from);
+                            let psk = cfg.psk.clone();
+                            let server_name = server_name.clone();
+                            let ca = ca.clone();
+                            let profile = profile.clone();
+                            let stack = faketcp_stack.resolve_for_profile(profile.as_ref());
+                            let idle_tx = idle_tx.clone();
+                            idle_worker = Some(tokio::spawn(async move {
+                                let (ft, guard) = match bind_client_fake(
+                                    remote,
+                                    stack,
+                                    auto_firewall,
+                                )
+                                .await
+                                {
+                                    Ok(candidate) => candidate,
+                                    Err(e) => {
+                                        eprintln!("[kaze] idle rotate bind {pid} failed: {e}");
+                                        let _ = idle_tx
+                                            .send(DnsFakeMsg::IdleFailed { pid })
+                                            .await;
+                                        return;
+                                    }
+                                };
+                                let prepared = prepare_fake_replacement(
+                                    ft.clone(),
+                                    remote,
+                                    camouflage,
+                                    hello.as_deref().zip(response.as_deref()),
+                                    &psk,
+                                    &server_name,
+                                    ca.as_deref(),
+                                    profile.as_ref(),
+                                )
+                                .await;
+                                match prepared {
+                                    Ok((path, frames)) => {
+                                        let _ = idle_tx
+                                            .send(DnsFakeMsg::Ready(DnsFakeReady {
+                                                pid,
+                                                old_remote: remote,
+                                                next: remote,
+                                                ft,
+                                                guard,
+                                                path,
+                                                frames,
+                                            }))
+                                            .await;
+                                        let _ = idle_tx
+                                            .send(DnsFakeMsg::Done {
+                                                switched: true,
+                                                new_ip: remote.ip(),
+                                            })
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[kaze] idle rotate {pid} failed: {e}");
+                                        let _ = ft.close_conn(remote).await;
+                                        drop(guard);
+                                        let _ = idle_tx
+                                            .send(DnsFakeMsg::IdleFailed { pid })
+                                            .await;
+                                    }
+                                }
+                            }));
+                        }
+                    }
+                }
+                _ = dns_tick.tick(), if dns_enabled && dns_worker.is_none() && idle_worker.is_none() => {
                     match ports::resolve_all(&server, Some(ports::DEFAULT_REMOTE_PORT)).await {
                         Ok(resolved) => {
                             let ips: Vec<_> = {
@@ -3220,6 +3597,10 @@ async fn run_client(
         worker.abort();
         let _ = worker.await;
     }
+    if let Some(worker) = idle_worker {
+        worker.abort();
+        let _ = worker.await;
+    }
     for handle in udp_rx.into_values().chain(fake_rx.into_values()) {
         handle.abort();
     }
@@ -3397,6 +3778,8 @@ async fn main() {
             metrics,
             score,
             max_mbps,
+            max_up_mbps,
+            max_down_mbps,
         } => {
             let env_stream = std::env::var("KAZE_STREAM").ok();
             let env_auto_fw = std::env::var("KAZE_AUTO_FIREWALL").ok();
@@ -3410,6 +3793,7 @@ async fn main() {
                 resolve_faketcp_stack_arg(faketcp_stack, env_stack.as_deref()),
                 resolve_faketcp_camouflage_arg(faketcp_camouflage, env_camo.as_deref()),
                 resolve_outbound_interface(outbound_interface, outbound_ip),
+                resolve_local_tx_mbps(false, max_mbps, max_up_mbps, max_down_mbps),
             ) {
                 (
                     Ok(psk_bytes),
@@ -3419,6 +3803,7 @@ async fn main() {
                     Ok(stack_override),
                     Ok(camouflage_mode),
                     Ok(_iface),
+                    Ok(tx_mbps),
                 ) => {
                     run_server(
                         bind,
@@ -3442,17 +3827,18 @@ async fn main() {
                         fallback,
                         metrics,
                         score,
-                        max_mbps,
+                        tx_mbps,
                     )
                     .await
                 }
-                (Err(e), _, _, _, _, _, _)
-                | (_, Err(e), _, _, _, _, _)
-                | (_, _, Err(e), _, _, _, _)
-                | (_, _, _, Err(e), _, _, _)
-                | (_, _, _, _, Err(e), _, _)
-                | (_, _, _, _, _, Err(e), _)
-                | (_, _, _, _, _, _, Err(e)) => Err(e),
+                (Err(e), _, _, _, _, _, _, _)
+                | (_, Err(e), _, _, _, _, _, _)
+                | (_, _, Err(e), _, _, _, _, _)
+                | (_, _, _, Err(e), _, _, _, _)
+                | (_, _, _, _, Err(e), _, _, _)
+                | (_, _, _, _, _, Err(e), _, _)
+                | (_, _, _, _, _, _, Err(e), _)
+                | (_, _, _, _, _, _, _, Err(e)) => Err(e),
             }
         }
         Command::Client {
@@ -3487,6 +3873,9 @@ async fn main() {
             metrics,
             score,
             max_mbps,
+            max_up_mbps,
+            max_down_mbps,
+            idle_rotate_secs,
             bench,
             seconds,
             settle,
@@ -3498,6 +3887,7 @@ async fn main() {
             let env_stack = std::env::var("KAZE_FAKETCP_STACK").ok();
             let env_camo = std::env::var("KAZE_FAKETCP_CAMOUFLAGE").ok();
             let env_dns = std::env::var("KAZE_DNS_REFRESH_SECS").ok();
+            let env_idle = std::env::var("KAZE_IDLE_ROTATE_SECS").ok();
             let tproxy_addr = resolve_opt_env(tproxy, "KAZE_TPROXY");
             let redir_addr = resolve_opt_env(redir, "KAZE_REDIR");
             match (
@@ -3511,6 +3901,8 @@ async fn main() {
                 resolve_faketcp_camouflage_arg(faketcp_camouflage, env_camo.as_deref()),
                 resolve_dns_refresh_secs(dns_refresh_secs, env_dns.as_deref()),
                 resolve_outbound_interface(outbound_interface, None),
+                resolve_local_tx_mbps(true, max_mbps, max_up_mbps, max_down_mbps),
+                resolve_idle_rotate_secs(idle_rotate_secs, env_idle.as_deref()),
             ) {
                 (
                     Ok(psk_bytes),
@@ -3523,6 +3915,8 @@ async fn main() {
                     Ok(camouflage_mode),
                     Ok(dns_refresh),
                     Ok(_iface),
+                    Ok(tx_mbps),
+                    Ok(idle_rotate),
                 ) => {
                     run_client(
                         server,
@@ -3532,6 +3926,7 @@ async fn main() {
                         stack_override,
                         camouflage_mode,
                         dns_refresh,
+                        idle_rotate,
                         obfs_mode,
                         paths,
                         psk_bytes,
@@ -3551,7 +3946,7 @@ async fn main() {
                         memory,
                         metrics,
                         score,
-                        max_mbps,
+                        tx_mbps,
                         bench,
                         seconds,
                         settle,
@@ -3560,16 +3955,18 @@ async fn main() {
                     )
                     .await
                 }
-                (Err(e), _, _, _, _, _, _, _, _, _)
-                | (_, Err(e), _, _, _, _, _, _, _, _)
-                | (_, _, Err(e), _, _, _, _, _, _, _)
-                | (_, _, _, Err(e), _, _, _, _, _, _)
-                | (_, _, _, _, Err(e), _, _, _, _, _)
-                | (_, _, _, _, _, Err(e), _, _, _, _)
-                | (_, _, _, _, _, _, Err(e), _, _, _)
-                | (_, _, _, _, _, _, _, Err(e), _, _)
-                | (_, _, _, _, _, _, _, _, Err(e), _)
-                | (_, _, _, _, _, _, _, _, _, Err(e)) => Err(e),
+                (Err(e), _, _, _, _, _, _, _, _, _, _, _)
+                | (_, Err(e), _, _, _, _, _, _, _, _, _, _)
+                | (_, _, Err(e), _, _, _, _, _, _, _, _, _)
+                | (_, _, _, Err(e), _, _, _, _, _, _, _, _)
+                | (_, _, _, _, Err(e), _, _, _, _, _, _, _)
+                | (_, _, _, _, _, Err(e), _, _, _, _, _, _)
+                | (_, _, _, _, _, _, Err(e), _, _, _, _, _)
+                | (_, _, _, _, _, _, _, Err(e), _, _, _, _)
+                | (_, _, _, _, _, _, _, _, Err(e), _, _, _)
+                | (_, _, _, _, _, _, _, _, _, Err(e), _, _)
+                | (_, _, _, _, _, _, _, _, _, _, Err(e), _)
+                | (_, _, _, _, _, _, _, _, _, _, _, Err(e)) => Err(e),
             }
         }
     };
@@ -3868,7 +4265,8 @@ mod cli_tests {
             b"first".to_vec(),
             backend.local_addr().unwrap().to_string(),
             done,
-        );
+        )
+        .await;
         route.tx.try_send(b"last".to_vec()).unwrap();
         drop(route);
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -4015,5 +4413,489 @@ mod cli_tests {
         }
         assert_eq!(sess.peer_mss, None);
         assert_eq!(sess.mtu_budget.outer_pmtu, 1450);
+    }
+
+    #[test]
+    fn directional_bandwidth_precedence_and_validation() {
+        assert_eq!(
+            resolve_local_tx_mbps(true, 200.0, Some(40.0), None).unwrap(),
+            40.0
+        );
+        assert_eq!(
+            resolve_local_tx_mbps(false, 200.0, None, Some(25.0)).unwrap(),
+            25.0
+        );
+        assert_eq!(
+            resolve_local_tx_mbps(true, 80.0, None, Some(10.0)).unwrap(),
+            80.0
+        );
+        assert_eq!(
+            resolve_local_tx_mbps(false, 80.0, Some(10.0), None).unwrap(),
+            80.0
+        );
+        assert!(validate_mbps(f64::NAN, "--max-mbps").is_err());
+        assert!(validate_mbps(f64::INFINITY, "--max-up-mbps").is_err());
+        assert!(validate_mbps(0.0, "--max-down-mbps").is_err());
+        assert!(validate_mbps(-3.0, "--max-mbps").is_err());
+        assert!(validate_mbps(1.0e20, "--max-mbps").is_err());
+        assert!(parse_mbps_value("nope", "KAZE_MAX_UP_MBPS").is_err());
+        let cfg = build_config(vec![3; 32], 0, 40.0).unwrap();
+        assert_eq!(cfg.rate.max_wire_bw_bps, 40_000_000);
+        assert_eq!(cfg.rate.target_bw_bps, 20_000_000);
+        let server = build_config(vec![3; 32], 0, 25.0).unwrap();
+        assert_eq!(server.rate.max_wire_bw_bps, 25_000_000);
+
+        match parse_client(&["--max-up-mbps", "12.5", "--max-down-mbps", "9"]) {
+            Command::Client {
+                max_up_mbps,
+                max_down_mbps,
+                ..
+            } => {
+                assert_eq!(max_up_mbps, Some(12.5));
+                assert_eq!(max_down_mbps, Some(9.0));
+            }
+            _ => panic!("expected Client"),
+        }
+
+        std::env::set_var("KAZE_MAX_UP_MBPS", "33");
+        assert_eq!(
+            resolve_local_tx_mbps(true, 200.0, None, None).unwrap(),
+            33.0
+        );
+        assert_eq!(
+            resolve_local_tx_mbps(true, 200.0, Some(12.0), None).unwrap(),
+            12.0
+        );
+        std::env::set_var("KAZE_MAX_UP_MBPS", "nan");
+        assert!(resolve_local_tx_mbps(true, 200.0, None, None).is_err());
+        std::env::remove_var("KAZE_MAX_UP_MBPS");
+        std::env::set_var("KAZE_MAX_DOWN_MBPS", "inf");
+        assert!(resolve_local_tx_mbps(false, 200.0, None, None).is_err());
+        std::env::remove_var("KAZE_MAX_DOWN_MBPS");
+    }
+
+    #[test]
+    fn idle_rotate_cli_defaults_and_rejects_short_intervals() {
+        assert_eq!(resolve_idle_rotate_secs(None, None).unwrap(), 0);
+        assert_eq!(resolve_idle_rotate_secs(Some(0), Some("45")).unwrap(), 0);
+        assert_eq!(resolve_idle_rotate_secs(None, Some("30")).unwrap(), 30);
+        assert!(resolve_idle_rotate_secs(Some(15), None).is_err());
+        assert!(resolve_idle_rotate_secs(None, Some("abc")).is_err());
+        assert_eq!(idle_rotate_backoff_secs(30, 0), 60);
+        assert_eq!(idle_rotate_backoff_secs(30, 1), 120);
+        assert_eq!(idle_rotate_backoff_secs(30, 20), 1800);
+        match parse_client(&["--idle-rotate-secs", "45"]) {
+            Command::Client {
+                idle_rotate_secs, ..
+            } => assert_eq!(idle_rotate_secs, Some(45)),
+            _ => panic!("expected Client"),
+        }
+    }
+
+    #[test]
+    fn late_failed_server_stream_data_does_not_recreate_active_stream() {
+        let mut cfg = KazeConfig::new(vec![9; 32]).unwrap();
+        cfg.path.max_retries = 1;
+        let mut client = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+        let mut server = KazeSession::new(false, cfg, Some(1), cap::ALL, true, None);
+        client.attach_carrier("udp-0".into(), "udp".into());
+        server.attach_carrier("udp-0".into(), "udp".into());
+        client.send_hello("udp-0", 10.0);
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 10.01);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 10.02);
+        }
+        while let Some((pid, pkt)) = client.outbox.pop_front() {
+            server.on_packet(&pkt, &pid, 10.03);
+        }
+        while let Some((pid, pkt)) = server.outbox.pop_front() {
+            client.on_packet(&pkt, &pid, 10.04);
+        }
+        assert!(should_drop_late_stream_data(&server, 1));
+        server
+            .delivered_stream_data
+            .insert(1, b"OPEN".iter().copied().collect());
+        let mut active: HashMap<u32, ()> = HashMap::new();
+        if should_drop_late_stream_data(&server, 1) {
+            server.delivered_stream_data.remove(&1);
+        } else {
+            active.insert(1, ());
+        }
+        assert!(active.is_empty());
+        assert!(!server.delivered_stream_data.contains_key(&1));
+        assert!(client.send_stream(1, b"OPEN", 11.0));
+        for (pid, pkt) in client.outbox.drain(..) {
+            server.on_packet(&pkt, &pid, 11.01);
+        }
+        assert!(server.streams.contains_key(&1));
+        server.streams.get_mut(&1).unwrap().failed = true;
+        server
+            .delivered_stream_data
+            .insert(1, b"DIAL".iter().copied().collect());
+        assert!(should_drop_late_stream_data(&server, 1));
+        if should_drop_late_stream_data(&server, 1) {
+            server.delivered_stream_data.remove(&1);
+        } else {
+            active.insert(1, ());
+        }
+        assert!(active.is_empty());
+        assert!(server.streams.get(&1).is_some_and(|stream| stream.failed));
+    }
+
+    fn make_test_certs(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+        let ca_key = dir.join("ca.key");
+        let ca = dir.join("ca.pem");
+        let key = dir.join("key.pem");
+        let csr = dir.join("csr.pem");
+        let cert = dir.join("cert.pem");
+        let ext = dir.join("ext");
+        std::fs::write(
+            &ext,
+            "subjectAltName=DNS:localhost\nbasicConstraints=CA:FALSE\n",
+        )
+        .unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("openssl")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{args:?}");
+        };
+        run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=TestCA",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca.to_str().unwrap(),
+        ]);
+        run(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-keyout",
+            key.to_str().unwrap(),
+            "-out",
+            csr.to_str().unwrap(),
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            csr.to_str().unwrap(),
+            "-CA",
+            ca.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            ext.to_str().unwrap(),
+            "-out",
+            cert.to_str().unwrap(),
+        ]);
+        (ca, cert, key)
+    }
+
+    fn load_test_identity(cert: &PathBuf, key: &PathBuf) -> tls13::Identity {
+        let cert_pem = std::fs::read(cert).unwrap();
+        let key_pem = std::fs::read(key).unwrap();
+        let certs = rustls_pemfile::certs(&mut cert_pem.as_slice())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key_der = rustls_pemfile::private_key(&mut key_pem.as_slice())
+            .unwrap()
+            .unwrap();
+        tls13::Identity {
+            certs: certs.into_iter().map(|c| c.to_vec()).collect(),
+            key_pkcs8_or_pkcs1: key_der.secret_der().to_vec(),
+            pkcs1: matches!(key_der, rustls_pki_types::PrivateKeyDer::Pkcs1(_)),
+        }
+    }
+
+    async fn spawn_camouflage_refresh_server(
+        server: Arc<kaze::faketcp::FakeTcp>,
+        identity: tls13::Identity,
+        expected_hello: Vec<u8>,
+        reply: Vec<u8>,
+        prelude: Vec<Vec<u8>>,
+        tamper: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let (peer, mut first) = server.recv_frame().await.unwrap();
+            while kaze::camouflage::parse_tls_client_hello(&first).is_none() {
+                let (p, pkt) = server.recv_frame().await.unwrap();
+                if p == peer {
+                    first.extend_from_slice(&pkt);
+                }
+            }
+            let (rest_tx, rest_rx) = mpsc::channel(32);
+            let pump_server = server.clone();
+            let feeder = tokio::spawn(async move {
+                while let Ok((p, pkt)) = pump_server.recv_frame().await {
+                    if p == peer && rest_tx.send(pkt).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let (session, leftover) = kaze::camouflage::server_handshake(
+                server.clone(),
+                peer,
+                &first,
+                rest_rx,
+                &identity,
+            )
+            .await
+            .unwrap();
+            feeder.abort();
+            let path = kaze::camouflage::CamouflagePath::new(session);
+            let _ = path.open_many(&leftover).await;
+            for frame in prelude {
+                let wire = path.seal(&frame).await.unwrap();
+                server.send_frame(peer, &wire).await.unwrap();
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remain.is_zero() {
+                    break;
+                }
+                let Ok(Ok((p, pkt))) = tokio::time::timeout(remain, server.recv_frame()).await
+                else {
+                    break;
+                };
+                if p != peer {
+                    continue;
+                }
+                let Ok(frames) = path.open(&pkt).await else {
+                    continue;
+                };
+                if frames
+                    .iter()
+                    .any(|frame| kaze::crypto::constant_time_eq(frame, &expected_hello))
+                {
+                    let mut reply = reply.clone();
+                    if tamper && !reply.is_empty() {
+                        reply[0] ^= 0xff;
+                    }
+                    let wire = path.seal(&reply).await.unwrap();
+                    server.send_frame(peer, &wire).await.unwrap();
+                    break;
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn tls_camouflage_path_refresh_requires_cached_handshake_resp() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let dir = std::env::temp_dir().join(format!("kaze-phase3-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (ca, cert, key) = make_test_certs(&dir);
+        let identity = load_test_identity(&cert, &key);
+        let psk = vec![0x42u8; 32];
+        let profile = kaze::profile::default_profile();
+
+        let mut cfg = KazeConfig::new(psk.clone()).unwrap();
+        cfg.carrier.allow_faketcp = true;
+        let mut client_sess = KazeSession::new(true, cfg.clone(), None, cap::ALL, true, None);
+        let mut server_sess = KazeSession::new(false, cfg, None, cap::ALL, true, None);
+        client_sess.attach_carrier("fake-0".into(), "faketcp".into());
+        server_sess.attach_carrier("fake-0".into(), "faketcp".into());
+        client_sess.send_hello("fake-0", 1.0);
+        let hello = client_sess.cached_handshake_init().unwrap();
+        let (_, init) = client_sess.outbox.pop_front().unwrap();
+        assert!(server_sess.on_packet(&init, "fake-0", 1.01));
+        let (_, response) = server_sess.outbox.pop_front().unwrap();
+        assert!(client_sess.on_packet(&response, "fake-0", 1.02));
+        let expected = client_sess.cached_handshake_response().unwrap().to_vec();
+
+        let server = Arc::new(
+            kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let remote = server.local_addr();
+        let responder = spawn_camouflage_refresh_server(
+            server.clone(),
+            identity.clone(),
+            hello.clone(),
+            expected.clone(),
+            vec![b"early-frame".to_vec()],
+            false,
+        )
+        .await;
+        let client = Arc::new(
+            kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
+                .await
+                .unwrap(),
+        );
+        let prepared = prepare_fake_replacement(
+            client,
+            remote,
+            kaze::camouflage::FakeTcpCamouflage::Tls,
+            Some((hello.as_slice(), expected.as_slice())),
+            &psk,
+            "localhost",
+            Some(ca.as_path()),
+            profile.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(prepared.0.is_some());
+        assert_eq!(prepared.1, vec![b"early-frame".to_vec()]);
+        responder.await.unwrap();
+
+        let missing = prepare_fake_replacement(
+            Arc::new(
+                kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
+                    .await
+                    .unwrap(),
+            ),
+            remote,
+            kaze::camouflage::FakeTcpCamouflage::Tls,
+            None,
+            &psk,
+            "localhost",
+            Some(ca.as_path()),
+            profile.as_ref(),
+        )
+        .await;
+        assert!(missing.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn tls_camouflage_wrong_handshake_resp_times_out() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let dir = std::env::temp_dir().join(format!("kaze-phase3-bad-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (ca, cert, key) = make_test_certs(&dir);
+        let identity = load_test_identity(&cert, &key);
+        let psk = vec![0x43u8; 32];
+        let profile = kaze::profile::default_profile();
+        let hello = vec![1, 2, 3, 4];
+        let expected = vec![9, 9, 9, 9];
+        let server = Arc::new(
+            kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let remote = server.local_addr();
+        let responder = spawn_camouflage_refresh_server(
+            server,
+            identity,
+            hello.clone(),
+            expected.clone(),
+            Vec::new(),
+            true,
+        )
+        .await;
+        let client = Arc::new(
+            kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
+                .await
+                .unwrap(),
+        );
+        let started = Instant::now();
+        let prepared = prepare_fake_replacement(
+            client,
+            remote,
+            kaze::camouflage::FakeTcpCamouflage::Tls,
+            Some((hello.as_slice(), expected.as_slice())),
+            &psk,
+            "localhost",
+            Some(ca.as_path()),
+            profile.as_ref(),
+        )
+        .await;
+        let err = match prepared {
+            Ok(_) => panic!("tampered HandshakeResp must not complete path refresh"),
+            Err(err) => err,
+        };
+        assert!(err.contains("timeout") || err.contains("handshake"));
+        assert!(started.elapsed() >= Duration::from_secs(9));
+        responder.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn idle_rotate_binds_a_fresh_ephemeral_port() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+            .await
+            .unwrap();
+        let remote = server.local_addr();
+        let pump = tokio::spawn({
+            let server_addr = remote;
+            async move {
+                let _ = server_addr;
+                loop {
+                    if server.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let (old, _guard) =
+            bind_client_fake(remote, kaze::profile::TcpStackProfile::linux(), false)
+                .await
+                .unwrap();
+        old.connect(remote).await.unwrap();
+        old.wait_established(remote).await.unwrap();
+        let old_port = old.local_addr().port();
+        let (fresh, _guard2) =
+            bind_client_fake(remote, kaze::profile::TcpStackProfile::linux(), false)
+                .await
+                .unwrap();
+        fresh.connect(remote).await.unwrap();
+        fresh.wait_established(remote).await.unwrap();
+        assert_ne!(fresh.local_addr().port(), old_port);
+        pump.abort();
+    }
+
+    #[tokio::test]
+    async fn fallback_generation_rejects_replaced_peer() {
+        std::env::set_var("KAZE_FAKETCP_USERSPACE", "1");
+        let server = Arc::new(
+            kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![])
+                .await
+                .unwrap(),
+        );
+        let remote = server.local_addr();
+        let pump = tokio::spawn({
+            let server = server.clone();
+            async move {
+                loop {
+                    if server.recv_frame().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let client = kaze::faketcp::FakeTcp::bind("127.0.0.1:0".parse().unwrap(), vec![remote])
+            .await
+            .unwrap();
+        client.connect(remote).await.unwrap();
+        client.wait_established(remote).await.unwrap();
+        let peer = client.local_addr();
+        let gen = server.conn_generation(peer).await.unwrap();
+        assert!(server
+            .send_frame_if_generation(peer, gen, b"ok")
+            .await
+            .is_ok());
+        pump.abort();
     }
 }

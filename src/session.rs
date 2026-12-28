@@ -149,6 +149,11 @@ pub struct KazeSession {
 
     // Timers
     pub last_rx: f64,
+    pub last_tx: f64,
+    /// Last non-keepalive receive, used by idle 5-tuple rotation.
+    pub last_user_rx: f64,
+    /// Last non-keepalive transmit, used by idle 5-tuple rotation.
+    pub last_user_tx: f64,
     last_ping: f64,
     last_round: f64,
 
@@ -322,6 +327,9 @@ impl KazeSession {
             binding: None,
             last_response: -1e9,
             last_rx: 0.0,
+            last_tx: 0.0,
+            last_user_rx: 0.0,
+            last_user_tx: 0.0,
             last_ping: 0.0,
             last_round: 0.0,
             metrics: DiagnosticsRegistry::default(),
@@ -738,12 +746,17 @@ impl KazeSession {
             self.outbox.push_back((pid.to_string(), data));
             self.metrics.wire_bytes_sent += n as u64;
             self.path_mgr.record_send(pid, n, &mut self.metrics);
+            self.last_tx = now;
+            self.last_user_tx = now;
         }
     }
 
     fn establish(&mut self, pid: &str, now: f64) {
         self.handshake_complete = true;
         self.last_rx = now;
+        self.last_tx = now;
+        self.last_user_rx = now;
+        self.last_user_tx = now;
         self.last_ping = now;
         self.activate(pid);
         if (self.negotiated_caps & cap::CAREFUL_RESUME) == 0 {
@@ -791,6 +804,10 @@ impl KazeSession {
         self.path_mgr
             .record_send(path_id, wire_len, &mut self.metrics);
         self.metrics.wire_bytes_sent += wire_len as u64;
+        self.last_tx = now;
+        if category != "keepalive" {
+            self.last_user_tx = now;
+        }
         match category {
             "fec" => self.metrics.fec_bytes_sent += wire_len as u64,
             "harq" => self.metrics.harq_bytes_sent += wire_len as u64,
@@ -1311,6 +1328,9 @@ impl KazeSession {
             return Err("data before handshake complete");
         }
         self.last_rx = now;
+        if h.msg_type != MsgType::Keepalive {
+            self.last_user_rx = now;
+        }
         if h.epoch == self.epoch {
             self.binding = None;
         }

@@ -75,7 +75,7 @@ Linux 客户端支持通过透明代理自动截流并经 `DIAL<host:port>` 交�
 
 服务端可用 `--outbound-ip 192.0.2.10` 为固定转发和 DIAL 的目标 TCP 连接指定本机源地址，请换成实际地址。绑定失败或目标地址族不匹配时连接失败。此选项不指定网卡索引，不改变 DNS、TUN 和隧道监听地址，具体出口由系统路由决定。
 
-客户端 `--server` / `--tls-server` 可以省略端口：`example.com`、`1.2.3.4`、`[2001:db8::1]` 默认连 443，QUIC 客户端同样适用；显式 `host:port` 与端口段解析保持不变。主机名远端默认每 60 秒重新解析（`--dns-refresh-secs` / `KAZE_DNS_REFRESH_SECS`，`0` 关闭）。若新结果仍包含当前 IP 则不切换；解析失败只记日志并保留现有对端。解析结果不再包含当前 IP 时，客户端在不拆除会话的前提下更新 UDP 对端或重建 fake-TCP 路径。
+客户端 `--server` / `--tls-server` 可以省略端口：`example.com`、`1.2.3.4`、`[2001:db8::1]` 默认连 443，QUIC 客户端同样适用；显式 `host:port` 与端口段解析保持不变。主机名远端默认每 60 秒重新解析（`--dns-refresh-secs` / `KAZE_DNS_REFRESH_SECS`，`0` 关闭）。周期 DNS 刷新只作用于 UDP 与 fake-TCP 路径，不会迁移已建立的 QUIC/TLS 连接。若新结果仍包含当前 IP 则不切换；解析失败只记日志并保留现有对端。解析结果不再包含当前 IP 时，客户端在不拆除会话的前提下更新 UDP 对端或重建 fake-TCP 路径。握手完成后若超过 2 秒没有收到对端数据，QUIC/TLS 客户端会重新解析 `--server`（不是 `--tls-server`），并在返回多个地址时重连到下一个远端。
 
 `--outbound-interface <iface>`（或 `KAZE_OUTBOUND_INTERFACE`）把出站 UDP、TCP/TLS、用户态/原始 fake-TCP 以及 fallback 出站套接字绑到指定网卡。Linux 使用 `SO_BINDTODEVICE`（通常需要 `CAP_NET_RAW`），macOS/BSD 使用 `IP_BOUND_IF` / `IPV6_BOUND_IF`，Windows 使用接口索引或友好名配合 `IP_UNICAST_IF` / `IPV6_UNICAST_IF`。接口不存在、权限不足，或与 `--outbound-ip` 地址不属于同一接口时，进程会给出明确错误并退出。
 
@@ -212,6 +212,8 @@ let profile = registry.resolve("my-browser")?;
 
 未启用 TUN 的 Rust 服务端回显已认证数据报。sent 仅含成功提交的包，backpressure 为本地拒发次数，received 和 loss_pct 以等待期结束时的回显为准。goodput_mbps 是回显载荷除以发送时长，amplification 仅含 Kaze 层开销。延迟是收到回显的样本往返时间。使用 --metrics 127.0.0.1:9100 和 --score 10 开启 HTTP 与周期 JSON。/healthz 表示进程可响应，服务端 /metrics 当前仅显示一次采样中的一个会话。
 
-可用 --tier 0..4 调整初始 RS 冗余，--max-mbps 默认 200，--memory 指定客户端路径记忆文件。控制参数见 [config.rs](src/config.rs)。实现未经独立安全审计，避免将未经认证的本地接口暴露到公网。
+可用 --tier 0..4 调整初始 RS 冗余，--max-mbps 默认 200，--memory 指定客户端路径记忆文件。`--max-up-mbps` / `KAZE_MAX_UP_MBPS` 限制客户端到服务端的本地 TX，`--max-down-mbps` / `KAZE_MAX_DOWN_MBPS` 限制服务端到客户端的本地 TX。二者都是每会话线速上限（含 FEC 与封装开销），不是服务端全部会话合计。有效本地 TX 优先级为：本端方向 CLI 旗标 > 对应环境变量 > `--max-mbps` > 默认 200。客户端配置 download 上限或服务端配置 upload 上限时只警告，因为本地 pacing 不能限制对端 TX。控制参数见 [config.rs](src/config.rs)。实现未经独立安全审计，避免将未经认证的本地接口暴露到公网。
+
+客户端 fake-TCP 可用 `--idle-rotate-secs` / `KAZE_IDLE_ROTATE_SECS` 在握手完成后、会话空闲达到该秒数时更换临时源端口。默认 0 关闭；非 0 值必须 ≥ 30。该选项只作用于客户端 fake-TCP，UDP/QUIC/TLS 会忽略并记录一次说明。轮换与 DNS 热切换互斥；校验失败时保留旧路径并指数退避。
 
 CI 在 Linux、macOS 和 Windows 测试并构建。Linux 还执行 [双进程互操作测试](scripts/rust_smoke.sh) 和 [netem 压测](scripts/rust_netem.sh)。后者需要网络命名空间权限，双向各施加 30 ms、2% 丢包、20 Mbps 限速。原 Python 脚本与压测基线保留在 [PYTHON.md](PYTHON.md)。
